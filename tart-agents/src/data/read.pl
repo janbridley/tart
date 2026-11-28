@@ -1,25 +1,29 @@
+# Print the requested line range with cat -n numbering under a shared file lock.
+use strict;
 use warnings;
 use Errno qw(ENOENT);
-our ($start, $end);
+use Fcntl qw(O_RDONLY O_NONBLOCK LOCK_SH);
 
-# Number a file's lines `cat -n` style, keeping only the bounded lines. The
-# The harness prepends a preamble assigning $start and $end, or unbounded if not set.
-my $file = $ARGV[0];
-open(my $in, '<', $file) or do {
-    # Exit 3 names a missing file so the harness can easily catch these cases.
+# Status 3 means missing and 4 means non-regular; tools.rs translates both.
+my ($path, $start, $end) = @ARGV;
+$start //= 1;
+$end //= 0;
+sub reject_special { print STDERR "read: not a regular file: $path"; exit 4 }
+reject_special() if stat($path) && !-f _;
+sysopen(my $file, $path, O_RDONLY | O_NONBLOCK) or do {
     exit 3 if $! == ENOENT;
-    warn "read: cannot open $file: $!\n";
-    exit 1
+    warn "read: cannot open $path: $!\n";
+    exit 1;
 };
-flock($in, 1) or do { warn "read: cannot lock $file: $!\n"; exit 1 };
-my $lines = 0;
-while (<$in>) {
-    $lines++;
-    printf "%6d\t%s", $., $_ if $. >= ($start || 0);
+-f $file or reject_special();
+binmode($file);
+flock($file, LOCK_SH) or do { warn "read: cannot lock $path: $!\n"; exit 1 };
+
+while (<$file>) {
+    printf "%6d\t%s", $., $_ if $. >= $start;
     exit if $end && $. >= $end;
 }
-# An empty file gets Claude Code's reminder, since there are no lines to show.
-if ($lines == 0) {
+if (!$.) {
     # <https://github.com/zai-org/ZCode/blob/328c1a0c0ffaa5a4f65e8fa199af5e4c20706e5f/apps/zcode-cli/packages/core/src/tool/handlers/read-text.ts#L15>
     print "<system-reminder>Warning: the file exists but the contents are empty.</system-reminder>\n";
 }

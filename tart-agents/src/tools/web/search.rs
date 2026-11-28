@@ -4,19 +4,15 @@ use std::ffi::OsString;
 use std::path::Path;
 use std::time::Duration;
 
-use crate::Progress;
-use crate::backends::{FunctionToolCall, Tool};
+use crate::backends::Tool;
 use crate::tools::{
-    CancelToken, combined_output, command_text_inline, misuse, parse_arguments, run_watched,
-    string_field, tool, traced, watched_failure,
+    ToolOutput, combined_output, command_text, landed_kill, parse_arguments, string_field,
+    timeout_text, tool,
 };
 
-use super::{temp_path, tool_binary, web_command};
+use super::{run_cli, tool_binary, web_command, web_scratch};
 
-/// The timeout every search runs under.
-///
-/// ddgs's `auto` backend can walk several engines before one answers, so a search needs
-/// a fair amount of headroom.
+/// Give ddgs time to try multiple search backends.
 const SEARCH_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Results returned when the model does not ask for a number.
@@ -54,8 +50,7 @@ fn search_definition() -> Tool {
     )
 }
 
-/// The search tool; `None` when no ddgs CLI is installed, so the model is never
-/// offered a tool that cannot run.
+/// Offer the search tool when the ddgs executable is available.
 #[must_use]
 pub(crate) fn search() -> Option<Tool> {
     tool_binary("TART_SEARCH_BIN", "ddgs").map(|_| search_definition())
@@ -63,23 +58,19 @@ pub(crate) fn search() -> Option<Tool> {
 
 /// One parsed search tool call.
 #[derive(Debug)]
-pub(super) struct Search {
+pub(in crate::tools) struct Search {
     /// The query, passed to ddgs as a single argv element.
-    pub query: String,
+    query: String,
     /// Results to return, clamped to 1-25.
-    pub max_results: u64,
+    max_results: u64,
     /// Recency window, one of the letters ddgs understands; `None` is any time.
-    pub timelimit: Option<String>,
+    timelimit: Option<String>,
     /// Search news articles rather than web pages.
-    pub news: bool,
+    news: bool,
 }
 
-/// Extract the fields from a search tool call's JSON arguments.
-///
-/// Optional fields fall back to ddgs's own defaults, wrong-typed values are
-/// ignored, and `timelimit` is validated against the four letters ddgs accepts
-/// so a nonsense value cannot become a CLI error.
-pub(super) fn parse_search(arguments: &str) -> anyhow::Result<Search> {
+/// Parse search arguments with bounds and defaults suitable for ddgs.
+pub(in crate::tools) fn parse_search(arguments: &str) -> anyhow::Result<Search> {
     let args = parse_arguments(arguments)?;
     Ok(Search {
         query: string_field(&args, "search", "query")?,
@@ -95,8 +86,7 @@ pub(super) fn parse_search(arguments: &str) -> anyhow::Result<Search> {
     })
 }
 
-/// The ddgs argv for one search: the subcommand, the query as a single argv
-/// element, the result count, any recency window, and the results file.
+/// Pass the query as one ddgs argument and request JSON in the scratch file.
 fn ddgs_args(search: &Search, results: &Path) -> Vec<OsString> {
     let mut args: Vec<OsString> = vec![
         if search.news { "news" } else { "text" }.into(),
@@ -114,56 +104,46 @@ fn ddgs_args(search: &Search, results: &Path) -> Vec<OsString> {
     args
 }
 
-/// Run one search tool call, reporting its steps to `on_progress`.
-///
-/// As with bash, a failure (no CLI, a rate-limited backend, a timeout) is
-/// content for the model, not an error.
-pub(in crate::tools) fn run_search<F: Fn(Progress)>(
-    call: &FunctionToolCall,
-    on_progress: &F,
-) -> String {
-    let search = match parse_search(&call.arguments) {
-        Ok(search) => search,
-        Err(error) => return misuse(call, on_progress, &error),
+/// Render ddgs results, falling back to CLI output when the JSON is unavailable.
+pub(in crate::tools) fn run_search(search: &Search) -> ToolOutput {
+    let Some(binary) = tool_binary("TART_SEARCH_BIN", "ddgs") else {
+        return ToolOutput::new(
+            "search: no ddgs CLI found; install one with `uv tool install ddgs` \
+             or point TART_SEARCH_BIN at it"
+                .to_string(),
+            None,
+        );
     };
-    traced(call, on_progress, || {
-        let Some(binary) = tool_binary("TART_SEARCH_BIN", "ddgs") else {
-            let text = "search: no ddgs CLI found; install one with `uv tool install ddgs` \
-                        or point TART_SEARCH_BIN at it"
-                .to_string();
-            return (text.clone(), text, None);
-        };
-        let results = temp_path("search", "json");
-        let mut ddgs = web_command(&binary);
-        ddgs.args(ddgs_args(&search, &results));
-        let outcome = run_watched(&mut ddgs, Some(SEARCH_TIMEOUT), &CancelToken::new());
-        // The results file is ours whatever happened: read it, then drop it.
-        let json = std::fs::read_to_string(&results).ok();
-        let _ = std::fs::remove_file(&results);
-        match json.as_deref().and_then(|json| render_results(&search, json)) {
-            Some(rendered) => (rendered.clone(), rendered, Some(0)),
-            None => match outcome {
-                Ok(run) => {
-                    let exit = run.output.status.code();
-                    // A success that rendered no results still reports the CLI's output.
-                    let text = watched_failure(&run, SEARCH_TIMEOUT).unwrap_or_else(|| {
-                        command_text_inline(&combined_output(&run.output), run.output.status, false)
-                    });
-                    (text.clone(), text, exit)
-                }
-                Err(error) => {
-                    let text = format!("error: {error}");
-                    (text.clone(), text, None)
-                }
-            },
+    let scratch = match web_scratch() {
+        Ok(scratch) => scratch,
+        Err(error) => return ToolOutput::io_error(&error),
+    };
+    let results = scratch.path().join("results.json");
+    let outcome = run_cli(
+        web_command(&binary).args(ddgs_args(search, &results)),
+        SEARCH_TIMEOUT,
+    );
+    if let Ok(json) = std::fs::read_to_string(results)
+        && let Some(text) = render_results(search, &json)
+    {
+        return ToolOutput::new(text, Some(0));
+    }
+    match outcome {
+        Ok(run) => {
+            let text = combined_output(&run.output);
+            let status = run.output.status;
+            let text = if landed_kill(run.killed, status).is_some() {
+                timeout_text(&text, SEARCH_TIMEOUT)
+            } else {
+                command_text(&text, status, false, false)
+            };
+            ToolOutput::new(text, status.code())
         }
-    })
+        Err(error) => ToolOutput::io_error(&error),
+    }
 }
 
-/// A non-empty, trimmed string field of a results record.
-///
-/// Looked up with `get` rather than indexing: a missing key in a `Map` panics,
-/// and news records carry no `href` for the url lookup to find.
+/// Get a trimmed, nonempty string from a result record if the key exists.
 fn field<'a>(
     record: &'a serde_json::Map<String, serde_json::Value>,
     name: &str,
@@ -177,9 +157,8 @@ fn field<'a>(
 
 /// Turn ddgs's results file into the numbered list the model reads, or `None`.
 fn render_results(search: &Search, json: &str) -> Option<String> {
-    let Ok(serde_json::Value::Array(records)) = serde_json::from_str(json) else {
-        return None;
-    };
+    let records: Vec<serde_json::Map<String, serde_json::Value>> =
+        serde_json::from_str(json).ok()?;
     if records.is_empty() {
         return Some(format!("no results for {:?}", search.query));
     }
@@ -190,7 +169,7 @@ fn render_results(search: &Search, json: &str) -> Option<String> {
         if search.news { "news" } else { "text" }
     );
     for (index, record) in records.iter().enumerate() {
-        rendered.push_str(&render_result(index + 1, record.as_object()?));
+        rendered.push_str(&render_result(index + 1, record));
     }
     Some(rendered)
 }
@@ -218,7 +197,6 @@ mod tests {
 
     use super::*;
     use crate::backends::openai_responses::WireTool;
-    use std::path::PathBuf;
 
     #[test]
     fn search_definition_requires_query() {
@@ -230,68 +208,36 @@ mod tests {
     }
 
     #[test]
-    fn parse_search_reads_the_query_and_defaults_the_rest() {
-        let search = parse_search(r#"{"query":"rust regex crate"}"#).unwrap();
-
-        assert_eq!(search.query, "rust regex crate");
-        assert_eq!(search.max_results, DEFAULT_SEARCH_RESULTS);
-        assert_eq!(search.timelimit, None);
-        assert!(!search.news);
-    }
-
-    #[test]
-    fn parse_search_clamps_results_and_drops_unknown_timelimits() {
-        let clamped =
-            parse_search(r#"{"query":"q","max_results":9000,"timelimit":"century","news":true}"#)
-                .unwrap();
-        assert_eq!(clamped.max_results, MAX_SEARCH_RESULTS);
-        assert_eq!(clamped.timelimit, None);
-        assert!(clamped.news);
-
-        let window = parse_search(r#"{"query":"q","timelimit":"w"}"#).unwrap();
-        assert_eq!(window.timelimit.as_deref(), Some("w"));
-    }
-
-    #[test]
-    fn parse_search_rejects_a_missing_query() {
+    fn search_arguments_map_to_ddgs() {
+        let results = Path::new("/tmp/tart-search.json");
+        for (input, expected) in [
+            (
+                r#"{"query":"rust web","max_results":5}"#,
+                &["text", "-q", "rust web", "-m", "5"][..],
+            ),
+            (
+                r#"{"query":"q","news":true,"timelimit":"d"}"#,
+                &["news", "-q", "q", "-m", "8", "-t", "d"],
+            ),
+            (
+                r#"{"query":"q","max_results":9000,"timelimit":"century","news":true}"#,
+                &["news", "-q", "q", "-m", "25"],
+            ),
+            (
+                r#"{"query":"q","max_results":0,"timelimit":"w"}"#,
+                &["text", "-q", "q", "-m", "1", "-t", "w"],
+            ),
+        ] {
+            let search = parse_search(input).unwrap();
+            let args = ddgs_args(&search, results);
+            assert_eq!(args[..args.len() - 2], *expected);
+            assert_eq!(args[args.len() - 2..], ["-o", "/tmp/tart-search.json"]);
+        }
         let error = parse_search(r#"{"timelimit":"d"}"#).unwrap_err().to_string();
-
         assert!(
             error.contains("The required parameter `query` is missing"),
             "{error}"
         );
-    }
-
-    #[test]
-    fn ddgs_args_pass_the_subcommand_query_bounds_and_results_file() {
-        let search = parse_search(r#"{"query":"rust web","max_results":5}"#).unwrap();
-        let results = PathBuf::from("/tmp/tart-search.json");
-        let text: Vec<OsString> = vec![
-            "text".into(),
-            "-q".into(),
-            "rust web".into(),
-            "-m".into(),
-            "5".into(),
-            "-o".into(),
-            "/tmp/tart-search.json".into(),
-        ];
-
-        assert_eq!(ddgs_args(&search, &results), text);
-
-        let news = parse_search(r#"{"query":"q","news":true,"timelimit":"d"}"#).unwrap();
-        let news_args: Vec<OsString> = vec![
-            "news".into(),
-            "-q".into(),
-            "q".into(),
-            "-m".into(),
-            "8".into(),
-            "-t".into(),
-            "d".into(),
-            "-o".into(),
-            "/tmp/tart-search.json".into(),
-        ];
-
-        assert_eq!(ddgs_args(&news, &results), news_args);
     }
 
     #[test]
