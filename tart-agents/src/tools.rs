@@ -13,11 +13,11 @@ use std::time::{Duration, Instant};
 
 use anyhow::Context as _;
 
-use crate::backends::{FunctionToolCall, Tool, tool};
+use crate::backends::{FunctionToolCall, Tool, ToolResult, tool};
 use nix::sys::signal::{Signal, kill, killpg};
 use nix::unistd::Pid;
 
-use crate::{Agent, AgentId, Agents, ChatMode, Progress, sandbox::Policy};
+use crate::{Agent, AgentId, Agents, ChatMode, ImageAttachment, Progress, sandbox::Policy};
 
 mod web;
 
@@ -32,6 +32,7 @@ const EDIT_PROGRAM: &str = include_str!("data/edit.pl");
 const FILE_MISSING: i32 = 3;
 /// The Perl file tools' exit code for a directory, FIFO, or other special file.
 const FILE_NOT_REGULAR: i32 = 4;
+const FILE_IMAGE: i32 = 5;
 
 /// The timeout a bash call runs under when none is requested.
 const DEFAULT_BASH_TIMEOUT: Duration = Duration::from_secs(120);
@@ -99,9 +100,9 @@ pub(crate) fn bash() -> Tool {
 pub(crate) fn read() -> Tool {
     tool(
         "read",
-        "Read a file with line numbers (cat -n style) in a sandbox (reads restricted to \
-        granted roots); optionally pass an offset (1-based line to start from) and a \
-        limit (number of lines) to read a range",
+        "Read a file in a sandbox (reads restricted to granted roots). Text is numbered \
+        (cat -n style) and can be limited by offset and line count. PNG, JPEG, WebP, \
+        and GIF images up to 10 MiB are returned whole; line ranges apply only to text",
         serde_json::json!({
             "type": "object",
             "properties": {
@@ -289,7 +290,7 @@ pub(crate) fn execute<F: Fn(Progress)>(
     call: &FunctionToolCall,
     tools: &Tooling<'_>,
     on_progress: &F,
-) -> String {
+) -> ToolResult {
     traced(call, on_progress, || dispatch(call, tools))
 }
 
@@ -344,14 +345,18 @@ fn dispatch(call: &FunctionToolCall, tools: &Tooling<'_>) -> anyhow::Result<Tool
 
 /// A tool result with an optional separate view for the front end.
 struct ToolOutput {
-    text: String,
+    result: ToolResult,
     display: Option<String>,
     exit: Option<i32>,
 }
 
 impl ToolOutput {
     const fn new(text: String, exit: Option<i32>) -> Self {
-        Self { text, display: None, exit }
+        Self {
+            result: ToolResult::Text(text),
+            display: None,
+            exit,
+        }
     }
 
     /// Return a validation error the model can act on.
@@ -753,19 +758,23 @@ fn traced<F: Fn(Progress)>(
     call: &FunctionToolCall,
     on_progress: &F,
     run: impl FnOnce() -> anyhow::Result<ToolOutput>,
-) -> String {
+) -> ToolResult {
     on_progress(Progress::ToolStart {
         id: call.call_id.clone(),
         name: call.name.clone(),
         arguments: call.arguments.clone(),
     });
     let result = run().unwrap_or_else(ToolOutput::invalid);
+    let display = result.display.as_deref().unwrap_or(match &result.result {
+        ToolResult::Text(text) => text.as_str(),
+        ToolResult::Image(_) => "[image attachment]",
+    });
     on_progress(Progress::ToolOutput {
         id: call.call_id.clone(),
-        output: bounded(result.display.as_deref().unwrap_or(&result.text), CONTENT_CAP),
+        output: bounded(display, CONTENT_CAP),
         exit: result.exit,
     });
-    result.text
+    result.result
 }
 
 /// Run a sandboxed shell command with the turn’s cancellation token.
@@ -779,25 +788,29 @@ fn run_bash(bash: &Bash, tools: &Tooling<'_>) -> ToolOutput {
         };
     let text = combined_output(&output);
     let exit = output.status.code();
-    let mut result = match landed_kill(killed, output.status) {
-        Some(KillReason::Timeout) => ToolOutput::new(timeout_text(&text, bash.timeout), exit),
-        Some(KillReason::Cancelled) => ToolOutput::new(cancel_text(&text), exit),
+    let (mut text, mut display, exit) = match landed_kill(killed, output.status) {
+        Some(KillReason::Timeout) => (timeout_text(&text, bash.timeout), None, exit),
+        Some(KillReason::Cancelled) => (cancel_text(&text), None, exit),
         None => {
             let exempt = exit == Some(1) && exit_one_is_success(&bash.command);
-            ToolOutput {
-                text: command_text(&text, output.status, exempt, true),
-                display: Some(text),
-                exit: if exempt { Some(0) } else { exit },
-            }
+            (
+                command_text(&text, output.status, exempt, true),
+                Some(text),
+                if exempt { Some(0) } else { exit },
+            )
         }
     };
     if let Some(note) = note {
-        result.text.push_str(&note);
-        if let Some(display) = &mut result.display {
+        text.push_str(&note);
+        if let Some(display) = &mut display {
             display.push_str(&note);
         }
     }
-    result
+    ToolOutput {
+        result: ToolResult::Text(text),
+        display,
+        exit,
+    }
 }
 
 /// Run one command the user typed, with their privileges.
@@ -832,15 +845,27 @@ fn read_file(read: &Read, command: &mut Command) -> ToolOutput {
     // The Perl reader takes inclusive bounds, with zero marking an unbounded end.
     let start = read.offset.unwrap_or(1);
     let end = read.limit.map_or(0, |limit| start.saturating_add(limit - 1));
-    command
-        .args(["-e", READ_PROGRAM, "--", &read.file_path])
-        .args([start.to_string(), end.to_string()]);
+    command.args(["-e", READ_PROGRAM, "--", &read.file_path]).args([
+        start.to_string(),
+        end.to_string(),
+        ImageAttachment::MAX_BYTES.to_string(),
+    ]);
     match command.output() {
         Ok(output) if output.status.code() == Some(FILE_MISSING) => {
             ToolOutput::new(missing_file_message(), None)
         }
         Ok(output) if output.status.code() == Some(FILE_NOT_REGULAR) => {
             ToolOutput::new(combined_output(&output), None)
+        }
+        Ok(output) if output.status.code() == Some(FILE_IMAGE) => {
+            match ImageAttachment::from_bytes(&output.stdout) {
+                Ok(image) => ToolOutput {
+                    result: ToolResult::Image(image),
+                    display: None,
+                    exit: Some(0),
+                },
+                Err(error) => ToolOutput::invalid(error),
+            }
         }
         Ok(output) => ToolOutput::new(combined_output(&output), output.status.code()),
         Err(error) => ToolOutput::io_error(&error),
@@ -1525,8 +1550,8 @@ mod tests {
         };
         let result = read_file(&read, &mut Command::new("/usr/bin/perl"));
         assert_eq!(
-            result.text,
-            format!("read: not a regular file: {}", fifo.display())
+            String::try_from(result.result),
+            Ok(format!("read: not a regular file: {}", fifo.display()))
         );
         assert_eq!(result.exit, None);
     }
@@ -1588,7 +1613,7 @@ mod tests {
         assert_eq!(output_id, id);
         assert_eq!(name, request.name);
         assert_eq!(arguments, request.arguments);
-        (result, output, exit)
+        (result.try_into().expect("expected text output"), output, exit)
     }
 
     /// An output past the cap reaches the front end capped with the marker;
@@ -1603,7 +1628,8 @@ mod tests {
             || Ok(ToolOutput::new("x".repeat(70_000), Some(0))),
         );
 
-        assert_eq!(result.len(), 70_000, "the model sees the whole text");
+        let text = String::try_from(result).expect("expected text output");
+        assert_eq!(text.len(), 70_000, "the model sees the whole text");
         assert!(
             matches!(
                 events.borrow().as_slice(),
@@ -1692,7 +1718,9 @@ mod tests {
             &an_edit(path, old, new, replace_all),
             &mut Command::new("/usr/bin/perl"),
         )
-        .text
+        .result
+        .try_into()
+        .expect("expected text output")
     }
 
     #[test]
@@ -1822,7 +1850,8 @@ mod tests {
             let call = edit_call(file.path(), old, new);
             std::thread::spawn(move || {
                 let rig = TestSetup::new(std::env::temp_dir());
-                execute(&call, &rig.tools(), &|_| {})
+                String::try_from(execute(&call, &rig.tools(), &|_| {}))
+                    .expect("expected text output")
             })
         };
         let first = spawn_edit("UNO", "uno");
@@ -1905,7 +1934,8 @@ mod tests {
                 offset: None,
                 limit: None,
             };
-            read_file(&read, &mut Command::new("/usr/bin/perl")).text
+            let result = read_file(&read, &mut Command::new("/usr/bin/perl"));
+            String::try_from(result.result).expect("expected text output")
         });
 
         // The read blocks on the shared lock until the "edit" finishes.
@@ -1943,6 +1973,80 @@ mod tests {
             "read",
             serde_json::json!({"file_path": dir.path().join("missing")}).to_string(),
         );
-        assert_eq!(execute(&request, &rig.tools(), &|_| {}), missing_file_message());
+        assert_eq!(
+            String::try_from(execute(&request, &rig.tools(), &|_| {})),
+            Ok(missing_file_message())
+        );
+    }
+
+    const TEST_PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRosAAAAASUVORK5CYII=";
+
+    fn png_file(dir: &Path) -> Read {
+        use base64::{Engine as _, engine::general_purpose::STANDARD};
+
+        let path = dir.join("no-extension");
+        std::fs::write(&path, STANDARD.decode(TEST_PNG).unwrap()).unwrap();
+        Read {
+            file_path: path.display().to_string(),
+            offset: Some(2),
+            limit: Some(1),
+        }
+    }
+
+    #[test]
+    fn read_returns_whole_images_and_rejects_oversized_ones() {
+        let dir = tempfile::tempdir().unwrap();
+        let read = png_file(dir.path());
+        let request = call("read", "{}".to_string());
+        let events = std::cell::RefCell::new(Vec::new());
+        let result = traced(&request, &|event| events.borrow_mut().push(event), || {
+            Ok(read_file(&read, &mut Command::new("/usr/bin/perl")))
+        });
+        let transcript = crate::Transcript::new().unwrap();
+        transcript.push_round(Vec::new(), "", vec![(request, result)]);
+        let item = &transcript.request_items()[1];
+        let wire = serde_json::to_value(item).unwrap();
+        assert_eq!(wire["type"], "function_call_output");
+        assert_eq!(wire["call_id"], "call_0");
+        assert_eq!(wire["output"][0]["type"], "input_image");
+        assert_eq!(
+            wire["output"][0]["image_url"],
+            format!("data:image/png;base64,{TEST_PNG}")
+        );
+        assert_eq!(
+            serde_json::from_value::<crate::backends::InputItem>(wire).unwrap(),
+            *item
+        );
+        assert!(matches!(
+            events.borrow().as_slice(),
+            [Progress::ToolStart { .. }, Progress::ToolOutput { output, exit: Some(0), .. }]
+                if output == "[image attachment]"
+        ));
+
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&read.file_path)
+            .unwrap()
+            .set_len((ImageAttachment::MAX_BYTES + 1) as u64)
+            .unwrap();
+        let result = read_file(&read, &mut Command::new("/usr/bin/perl"));
+        assert_eq!(result.exit, Some(1));
+        assert_eq!(
+            String::try_from(result.result),
+            Ok("read: image exceeds 10 MiB\n".into())
+        );
+    }
+
+    #[apply(skip_unless_live!)]
+    #[test]
+    fn read_images_obeys_the_sandbox_policy() {
+        let dir = tempfile::tempdir().unwrap();
+        let read = png_file(dir.path());
+        let allowed = run_read(&read, &Policy::new(dir.path()).unwrap().read_only());
+        String::try_from(allowed.result).expect_err("expected image output");
+        let denied = run_read(&read, &Policy::no_access());
+        assert_ne!(denied.exit, Some(0));
+        let denied = String::try_from(denied.result).expect("expected text output");
+        assert!(denied.contains("Operation not permitted"));
     }
 }

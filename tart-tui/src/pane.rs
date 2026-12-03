@@ -569,7 +569,7 @@ impl Pane {
                 self.mode = Mode::Default;
             }
             KeyCode::Backspace
-                if self.prompt.lines.iter().all(String::is_empty) && !self.images.is_empty() =>
+                if self.prompt.line == 0 && self.prompt.g == 0 && !self.images.is_empty() =>
             {
                 self.images.pop();
             }
@@ -1244,6 +1244,7 @@ impl Pane {
         // swap the prompt for a one-row hint, so the draft is only wrapped when
         // the prompt actually renders.
         let cap = area.height.saturating_sub(4).max(1) as usize;
+        let image_row = !self.images.is_empty() && cap > 1 && area.width > GUTTER;
         let (prompt_height, layout) = if self.copy.is_some() || self.observing.is_some() {
             (1, None)
         } else {
@@ -1251,9 +1252,10 @@ impl Pane {
             // Row-wise motion (arrows, Cmd+←/→) wraps exactly like the paint.
             self.prompt.width = width;
             let layout = wrap_draft(&self.prompt.lines, (self.prompt.line, self.prompt.g), width);
-            (layout.rows.len().min(cap).max(1) as u16, Some(layout))
+            let text_height = layout.rows.len().min(cap - usize::from(image_row)).max(1);
+            ((text_height + usize::from(image_row)) as u16, Some(layout))
         };
-        let [transcript, bar_top, prompt_area, bar_bottom] = Layout::vertical([
+        let [transcript, bar_top, mut prompt_area, bar_bottom] = Layout::vertical([
             Constraint::Min(1),
             Constraint::Length(1),
             Constraint::Length(prompt_height),
@@ -1280,10 +1282,25 @@ impl Pane {
             return;
         }
         let buf = frame.buffer_mut();
+        let width = prompt_area.width - GUTTER;
+        if image_row {
+            let labels = (1..=self.images.len())
+                .map(|number| format!("[image #{number}]"))
+                .collect::<Vec<_>>()
+                .join(" ");
+            let labels = ellipsize(&labels, width as usize);
+            buf.set_span(
+                prompt_area.x + GUTTER,
+                prompt_area.y,
+                &Span::styled(labels, DIM_STYLE),
+                width,
+            );
+            prompt_area.y += 1;
+            prompt_area.height -= 1;
+        }
         // Live prompt: the "❯ " gutter (or "! " in the manual-command mode),
         // then the wrapped draft. The inverted caret cell marks the cursor, so the
         // terminal cursor stays hidden and the prompt viewport can never misplace it.
-        let width = prompt_area.width - GUTTER;
         let (glyph, glyph_style) = match self.mode {
             Mode::Bang => (BANG_PROMPT, BANG_STYLE),
             Mode::Plan => (PLAN_PROMPT, PLAN_STYLE),
@@ -1331,18 +1348,6 @@ impl Pane {
     ) {
         // Queued snippet reads the queue before `sync` borrows the transcript
         let queued = self.queued_text(bar_top.width);
-        let top_status = if self.images.is_empty()
-            || self.copy.is_some()
-            || self.observing.is_some()
-        {
-            queued
-        } else {
-            let images = ImageAttachment::describe("", self.images.len());
-            Some(match queued {
-                Some(queued) => ellipsize(&format!("{images} {queued}"), bar_top.width as usize),
-                None => images,
-            })
-        };
         // Wrap only what is new at an unchanged width, or rewrap if width
         // changed. While a subagent is observed, its view takes the main
         // conversation's place.
@@ -1374,7 +1379,7 @@ impl Pane {
             let pos = (area.x + cursor.col as u16, area.y + (cursor.row - top) as u16);
             invert(buf, pos);
         }
-        queued_rule(buf, bar_top, top_status.as_deref());
+        queued_rule(buf, bar_top, queued.as_deref());
         if let Some(perf) = &self.perf {
             // Replace the statusline with the perf counters
             let line = Line::from(Span::styled(format!("{perf} · {} rows", rows.len()), DIM_STYLE));
@@ -1908,9 +1913,9 @@ mod tests {
         let image = ImageAttachment::try_from(path.as_path()).unwrap();
         pane.stage_image(image.clone());
         let enter = key(KeyCode::Enter, KeyModifiers::NONE);
-        assert!(render(&mut pane, (60, 8)).contains("[image attachment]"));
+        assert!(render(&mut pane, (60, 8)).contains("[image #1]"));
         pane.stage_image(image);
-        assert!(render(&mut pane, (60, 8)).contains("[2 image attachments]"));
+        assert!(render(&mut pane, (60, 8)).contains("[image #1] [image #2]"));
         std::fs::remove_file(&path).unwrap();
 
         pane.set_generating(true);
@@ -1929,10 +1934,18 @@ mod tests {
         assert_eq!(draft.images, conversation.user_images(start));
         conversation.rewind(start);
         pane.set_draft(draft);
+        pane.type_keys("look");
+        pane.on_key(key(KeyCode::Home, KeyModifiers::NONE));
         pane.on_key(key(KeyCode::Backspace, KeyModifiers::NONE));
-        assert!(render(&mut pane, (60, 8)).contains("[image attachment]"));
+        let shown = render(&mut pane, (60, 8));
+        assert!(shown.contains("[image #1]") && !shown.contains("[image #2]"));
+        assert_eq!(pane.prompt.text(), "look");
         pane.on_key(key(KeyCode::Backspace, KeyModifiers::NONE));
-        assert_eq!(pane.on_key(enter), None);
+        let Some(PaneEvent::Submit(draft)) = pane.on_key(enter) else {
+            panic!("the remaining text should submit");
+        };
+        assert_eq!(draft.text, "look");
+        assert!(draft.images.is_empty());
     }
 
     /// The bottom rule carries the token gauge; plain until usage arrives,

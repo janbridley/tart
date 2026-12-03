@@ -6,11 +6,11 @@ use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 
 use crate::backends::openai_responses::{
-    InputContent, InputImageContent, InputMessage, InputRole, InputTextContent,
+    InputContent, InputImageContent, InputMessage, InputRole, InputTextContent, image_content,
 };
 use crate::backends::{
     EasyInputContent, FunctionToolCall, InputItem, Item, MessageItem, OutputMessageContent,
-    ReasoningItemContent, Role, call_output, message,
+    ReasoningItemContent, Role, ToolResult, message,
 };
 use crate::{ImageAttachment, Progress};
 
@@ -206,12 +206,7 @@ impl Transcript {
                 ..Default::default()
             }));
         }
-        parts.extend(images.into_iter().map(|image| {
-            InputContent::InputImage(InputImageContent {
-                image_url: Some(image.into_url().into()),
-                ..Default::default()
-            })
-        }));
+        parts.extend(images.into_iter().map(image_content));
         self.push(InputItem::Item(Item::Message(MessageItem::Input(InputMessage {
             role: InputRole::User,
             content: parts,
@@ -269,7 +264,7 @@ impl Transcript {
         &self,
         round: Vec<InputItem>,
         answer: &str,
-        outputs: Vec<(FunctionToolCall, String)>,
+        outputs: Vec<(FunctionToolCall, ToolResult)>,
     ) {
         let messaged = round
             .iter()
@@ -285,7 +280,7 @@ impl Transcript {
         lines.extend(
             outputs
                 .into_iter()
-                .map(|(call, output)| RecordLine::fresh(call_output(&call, output))),
+                .map(|(call, output)| RecordLine::fresh(output.pair_with_call(&call))),
         );
     }
 
@@ -547,6 +542,10 @@ mod tests {
         items: Vec<InputItem>,
         outputs: Vec<(FunctionToolCall, String)>,
     ) {
+        let outputs = outputs
+            .into_iter()
+            .map(|(call, text)| (call, ToolResult::Text(text)))
+            .collect();
         transcript.push_round(items, "", outputs);
     }
 
@@ -559,7 +558,7 @@ mod tests {
         transcript.push_round(
             vec![call(bash_call()), call(skipped)],
             "checking",
-            vec![(bash_call(), "one\n".to_string())],
+            vec![(bash_call(), ToolResult::Text("one\n".to_string()))],
         );
         let items = serde_json::to_value(transcript.request_items()).unwrap();
         assert_eq!(items[1]["call_id"], "call_0");
@@ -575,7 +574,7 @@ mod tests {
         transcript.push_round(
             vec![reasoning("rs_0"), reasoning("rs_1"), call(bash_call())],
             "running ls\n",
-            vec![(bash_call(), "one\n".to_string())],
+            vec![(bash_call(), ToolResult::Text("one\n".to_string()))],
         );
         transcript.push_round(vec![reasoning("rs_2"), answer()], "All done.", Vec::new());
         transcript.push_round(Vec::new(), "", Vec::new());
@@ -589,7 +588,7 @@ mod tests {
                 reasoning("rs_1"),
                 call(bash_call()),
                 message(Role::Assistant, "running ls\n".to_string()),
-                call_output(&bash_call(), "one\n".to_string()),
+                ToolResult::Text("one\n".to_string()).pair_with_call(&bash_call()),
                 reasoning("rs_2"),
                 answer(),
             ]
@@ -768,7 +767,7 @@ mod tests {
             message(Role::System, "be terse".to_string()),
             message(Role::User, "hello".to_string()),
         ]);
-        transcript.push_round(Vec::new(), "", vec![(bash_call(), "one\n".to_string())]);
+        round(&transcript, Vec::new(), vec![(bash_call(), "one\n".to_string())]);
         transcript.push_assistant("hi".to_string()).unwrap();
 
         transcript.clear();
