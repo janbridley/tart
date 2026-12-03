@@ -14,6 +14,23 @@ pub(crate) use self::openai_responses::{
 /// config file and the wire spell it.
 pub use self::openai_responses::ReasoningEffort;
 
+pub(crate) enum ToolResult {
+    Text(String),
+    Image(crate::ImageAttachment),
+}
+
+#[cfg(test)]
+impl TryFrom<ToolResult> for String {
+    type Error = crate::ImageAttachment;
+
+    fn try_from(result: ToolResult) -> Result<Self, Self::Error> {
+        match result {
+            ToolResult::Text(text) => Ok(text),
+            ToolResult::Image(image) => Err(image),
+        }
+    }
+}
+
 /// The events of one round's stream, in arrival order.
 pub(crate) enum Event {
     /// A delta of the answer text.
