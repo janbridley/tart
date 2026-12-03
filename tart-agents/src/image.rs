@@ -1,4 +1,7 @@
 use std::fmt;
+use std::fs::File;
+use std::io::Read as _;
+use std::path::Path;
 
 use anyhow::Context as _;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
@@ -66,6 +69,25 @@ impl ImageAttachment {
         } else {
             format!("{text}\n{label}")
         }
+    }
+}
+
+impl TryFrom<&Path> for ImageAttachment {
+    type Error = anyhow::Error;
+
+    #[inline]
+    fn try_from(path: &Path) -> Result<Self, Self::Error> {
+        let read = || {
+            let metadata = path.metadata()?;
+            anyhow::ensure!(metadata.is_file(), "expected a regular file");
+            anyhow::ensure!(metadata.len() <= Self::MAX_BYTES as u64, "image exceeds 10 MiB");
+            let mut bytes = Vec::new();
+            File::open(path)?
+                .take((Self::MAX_BYTES + 1) as u64)
+                .read_to_end(&mut bytes)?;
+            Self::from_bytes(&bytes)
+        };
+        read().with_context(|| format!("reading image {}", path.display()))
     }
 }
 
