@@ -7,6 +7,7 @@ mod agents;
 mod debug;
 mod errors;
 mod history;
+mod image;
 mod progress;
 pub mod prompts;
 pub mod session;
@@ -22,6 +23,7 @@ pub mod chatgpt;
 pub mod sandbox;
 
 pub use history::Transcript;
+pub use image::ImageAttachment;
 pub use progress::Progress;
 pub use session::{CHAT_PROJECT, SESSIONS_ROOT, Session};
 
