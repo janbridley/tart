@@ -6,11 +6,13 @@ use std::io;
 use crate::pane::grapheme_width;
 use crossterm::clipboard::CopyToClipboard;
 use crossterm::execute;
+use image::ImageEncoder as _;
 use itertools::Itertools;
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Style};
 use ratatui::text::Line;
+use tart_agents::ImageAttachment;
 use unicode_segmentation::UnicodeSegmentation;
 
 /// The selection band's background.
@@ -109,9 +111,68 @@ pub(crate) fn copy(text: &str) -> io::Result<()> {
     execute!(io::stdout(), CopyToClipboard::to_clipboard_from(text))
 }
 
+pub(crate) enum Paste {
+    Image(ImageAttachment),
+    Text(String),
+}
+
+impl Paste {
+    pub(crate) fn from_clipboard() -> anyhow::Result<Self> {
+        let mut clipboard = arboard::Clipboard::new()?;
+        match clipboard.get_image() {
+            Ok(image) => encode_image(&image).map(Self::Image),
+            Err(arboard::Error::ContentNotAvailable) => match clipboard.get_text() {
+                Ok(text) => Ok(Self::Text(text)),
+                Err(arboard::Error::ContentNotAvailable) => {
+                    anyhow::bail!("clipboard has no image or text")
+                }
+                Err(error) => Err(error.into()),
+            },
+            Err(error) => Err(error.into()),
+        }
+    }
+}
+
+fn encode_image(image: &arboard::ImageData<'_>) -> anyhow::Result<ImageAttachment> {
+    let pixels = image.width.checked_mul(image.height);
+    anyhow::ensure!(
+        pixels.is_some_and(|count| count > 0
+            && count <= 32_000_000
+            && count * 4 == image.bytes.len()),
+        "invalid clipboard image or image exceeds 32 megapixels"
+    );
+    let mut png = Vec::new();
+    image::codecs::png::PngEncoder::new(&mut png).write_image(
+        &image.bytes,
+        u32::try_from(image.width)?,
+        u32::try_from(image.height)?,
+        image::ExtendedColorType::Rgba8,
+    )?;
+    ImageAttachment::from_bytes(&png)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clipboard_pixels_become_an_inline_png() {
+        let image = encode_image(&arboard::ImageData {
+            width: 1,
+            height: 1,
+            bytes: [255, 0, 0, 255].as_slice().into(),
+        })
+        .expect("one RGBA pixel");
+        let transcript = tart_agents::Transcript::new().expect("transcript");
+        transcript
+            .push_user_with_images(String::new(), vec![image])
+            .expect("record image");
+        let items = serde_json::to_value(transcript.request_items()).expect("serialize items");
+        let url = items[1]["content"][0]["image_url"]
+            .as_str()
+            .expect("inline image URL");
+        assert!(url.starts_with("data:image/png;base64,iVBORw0KGgo"));
+    }
 
     fn rows(texts: &[&str]) -> Vec<Line<'static>> {
         texts.iter().map(|t| Line::from(t.to_string())).collect()
