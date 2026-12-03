@@ -7,7 +7,7 @@ use crate::usage::TokenUsage;
 /// The record and tool types exchanged with the loop.
 pub(crate) use self::openai_responses::{
     EasyInputContent, FunctionToolCall, InputItem, Item, MessageItem, OutputMessageContent,
-    ReasoningItemContent, Role, Tool, call_output, message, tool,
+    ReasoningItemContent, Role, Tool, message, tool,
 };
 
 /// How hard the model reasons: the provider's own vocabulary, spelled as the
