@@ -23,7 +23,7 @@ use std::sync::{Arc, Mutex};
 #[cfg(test)]
 use std::task::Poll;
 
-use super::Event;
+use super::{Event, ToolResult};
 
 /// The record vocabulary the loop exchanges with the backend, plus
 /// the raw wire events for tests that serve a stream by hand.
@@ -383,17 +383,30 @@ pub(crate) fn tool(name: &str, description: &str, parameters: serde_json::Value)
     }
 }
 
-/// A tool call's output, paired back to its call.
-pub(crate) fn call_output(call: &FunctionToolCall, output: String) -> InputItem {
-    InputItem::Item(Item::FunctionCallOutput(FunctionCallOutputItemParam {
-        call_id: Some(call.call_id.clone()),
-        output: FunctionCallOutput::Text(output),
-        id: None,
-        status: None,
-        name: None,
-        namespace: call.namespace.clone(),
-        caller: None,
-    }))
+impl ToolResult {
+    /// A tool call's output, paired back to its call.
+    pub(crate) fn pair_with_call(self, call: &FunctionToolCall) -> InputItem {
+        let output = match self {
+            Self::Text(text) => FunctionCallOutput::Text(text),
+            Self::Image(image) => FunctionCallOutput::Content(vec![image_content(image)]),
+        };
+        InputItem::Item(Item::FunctionCallOutput(FunctionCallOutputItemParam {
+            call_id: Some(call.call_id.clone()),
+            output,
+            id: None,
+            status: None,
+            name: None,
+            namespace: call.namespace.clone(),
+            caller: None,
+        }))
+    }
+}
+
+pub(crate) fn image_content(image: crate::ImageAttachment) -> InputContent {
+    InputContent::InputImage(InputImageContent {
+        image_url: Some(image.into_url().into()),
+        ..Default::default()
+    })
 }
 
 #[cfg(test)]
@@ -502,7 +515,7 @@ mod tests {
                 // that never ran, which the record leaves out.
                 let outputs = match &item {
                     InputItem::Item(Item::FunctionCall(call)) => {
-                        vec![(call.clone(), "ok\n".to_string())]
+                        vec![(call.clone(), ToolResult::Text("ok\n".to_string()))]
                     }
                     _ => Vec::new(),
                 };
