@@ -1,14 +1,18 @@
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 
-use crate::Progress;
+use crate::backends::openai_responses::{
+    InputContent, InputImageContent, InputMessage, InputRole, InputTextContent,
+};
 use crate::backends::{
     EasyInputContent, FunctionToolCall, InputItem, Item, MessageItem, OutputMessageContent,
     ReasoningItemContent, Role, call_output, message,
 };
+use crate::{ImageAttachment, Progress};
 
 /// The system prompt for *tart*, included in every conversation.
 const SYSTEM: &str = include_str!("data/SYSTEM.md");
@@ -101,11 +105,6 @@ pub struct Transcript {
     reminder: Option<InputItem>,
 }
 
-/// Whether `item` is a plain message carrying `role`.
-pub(crate) fn is_message(item: &InputItem, role: Role) -> bool {
-    matches!(item, InputItem::EasyMessage(message) if message.role == role)
-}
-
 impl Transcript {
     /// The lines under their lock, poison recovered as [`crate::locked`] does.
     fn locked(&self) -> MutexGuard<'_, Vec<RecordLine>> {
@@ -153,7 +152,7 @@ impl Transcript {
         let mut lines = self.locked();
         let systems = lines
             .iter()
-            .take_while(|line| is_message(&line.item, Role::System))
+            .take_while(|line| line.item.is_message(Role::System))
             .count();
         lines.truncate(start.max(systems));
     }
@@ -165,16 +164,22 @@ impl Transcript {
         self.locked()
             .iter()
             .enumerate()
-            .filter_map(|(index, line)| match &line.item {
-                InputItem::EasyMessage(message) => match (&message.role, &message.content) {
-                    (Role::User, EasyInputContent::Text(text)) => Some((index, text.clone())),
-                    // Prompts, answers, and content lists the harness never
-                    // rewinds to can be skipped
-                    _ => None,
-                },
-                _ => None,
+            .filter_map(|(index, line)| {
+                line.item
+                    .user_message()
+                    .map(|message| (index, message.text().into_owned()))
             })
             .collect()
+    }
+
+    pub(crate) fn opening_user_line(&self) -> Option<String> {
+        self.locked().iter().find_map(|line| {
+            let message = line.item.user_message()?;
+            let text = message.text();
+            let opening = text.lines().next().unwrap_or_default();
+            let count = if text.trim().is_empty() { message.image_count() } else { 0 };
+            Some(ImageAttachment::describe(opening, count))
+        })
     }
 
     /// Record the user's turn.
@@ -182,6 +187,50 @@ impl Transcript {
     pub fn push_user(&self, text: String) -> anyhow::Result<()> {
         self.push(message(Role::User, text));
         Ok(())
+    }
+
+    /// Record a user turn with inline image attachments.
+    #[inline]
+    pub fn push_user_with_images(
+        &self,
+        text: String,
+        images: Vec<ImageAttachment>,
+    ) -> anyhow::Result<()> {
+        if images.is_empty() {
+            return self.push_user(text);
+        }
+        let mut parts = Vec::with_capacity(images.len() + 1);
+        if !text.is_empty() {
+            parts.push(InputContent::InputText(InputTextContent {
+                text,
+                ..Default::default()
+            }));
+        }
+        parts.extend(images.into_iter().map(|image| {
+            InputContent::InputImage(InputImageContent {
+                image_url: Some(image.into_url().into()),
+                ..Default::default()
+            })
+        }));
+        self.push(InputItem::Item(Item::Message(MessageItem::Input(InputMessage {
+            role: InputRole::User,
+            content: parts,
+            ..Default::default()
+        }))));
+        Ok(())
+    }
+
+    /// Recover the inline images of a recorded user turn for editing.
+    #[inline]
+    pub fn user_images(&self, index: usize) -> Vec<ImageAttachment> {
+        let lines = self.locked();
+        let Some(message) = lines.get(index).and_then(|line| line.item.user_message()) else {
+            return Vec::new();
+        };
+        message
+            .images()
+            .filter_map(|image| ImageAttachment::from_data_url(image.image_url.as_deref()?).ok())
+            .collect()
     }
 
     /// Record the assistant's final answer for the current turn.
@@ -261,7 +310,7 @@ impl Transcript {
         if let Some(preamble) = &self.preamble {
             let systems = items
                 .iter()
-                .take_while(|item| is_message(item, Role::System))
+                .take_while(|item| item.is_message(Role::System))
                 .count();
             items.insert(systems, preamble.clone());
         }
@@ -281,12 +330,82 @@ impl Transcript {
     }
 }
 
+pub(crate) trait InputItemExt {
+    fn is_message(&self, role: Role) -> bool;
+    fn user_message(&self) -> Option<UserMessage<'_>>;
+}
+
+impl InputItemExt for InputItem {
+    #[inline]
+    fn is_message(&self, role: Role) -> bool {
+        matches!(self, Self::EasyMessage(message) if message.role == role)
+            || (role == Role::User && self.user_message().is_some())
+    }
+
+    #[inline]
+    fn user_message(&self) -> Option<UserMessage<'_>> {
+        match self {
+            Self::EasyMessage(message) if message.role == Role::User => match &message.content {
+                EasyInputContent::Text(text) => Some(UserMessage::Text(text)),
+                EasyInputContent::ContentList(parts) => Some(UserMessage::Parts(parts)),
+            },
+            Self::Item(Item::Message(MessageItem::Input(message)))
+                if message.role == InputRole::User =>
+            {
+                Some(UserMessage::Parts(&message.content))
+            }
+            _ => None,
+        }
+    }
+}
+
+pub(crate) enum UserMessage<'a> {
+    Text(&'a str),
+    Parts(&'a [InputContent]),
+}
+
+impl UserMessage<'_> {
+    fn text(&self) -> Cow<'_, str> {
+        match self {
+            Self::Text(text) => Cow::Borrowed(text),
+            Self::Parts(parts) => Cow::Owned(
+                parts
+                    .iter()
+                    .filter_map(|part| match part {
+                        InputContent::InputText(text) => Some(text.text.as_str()),
+                        _ => None,
+                    })
+                    .collect(),
+            ),
+        }
+    }
+
+    fn images(&self) -> impl Iterator<Item = &InputImageContent> {
+        let parts = match self {
+            Self::Text(_) => &[],
+            Self::Parts(parts) => *parts,
+        };
+        parts.iter().filter_map(|part| match part {
+            InputContent::InputImage(image) => Some(image),
+            _ => None,
+        })
+    }
+
+    fn image_count(&self) -> usize {
+        self.images().count()
+    }
+}
+
 /// The events one recorded item replays as, in live order.
 fn replay_events(item: &InputItem) -> Vec<Progress> {
+    if let Some(message) = item.user_message() {
+        return vec![Progress::User(ImageAttachment::describe(
+            &message.text(),
+            message.image_count(),
+        ))];
+    }
     match item {
-        // tart's own words: the user's turn and the assistant's answer.
         InputItem::EasyMessage(message) => match (&message.role, &message.content) {
-            (Role::User, EasyInputContent::Text(text)) => vec![Progress::User(text.clone())],
             (Role::Assistant, EasyInputContent::Text(text)) => {
                 vec![Progress::Answer(text.clone())]
             }

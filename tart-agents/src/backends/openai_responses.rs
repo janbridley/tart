@@ -28,9 +28,9 @@ use super::Event;
 /// The record vocabulary the loop exchanges with the backend, plus
 /// the raw wire events for tests that serve a stream by hand.
 pub(crate) use async_openai::types::responses::{
-    EasyInputContent, FunctionTool as Tool, FunctionToolCall, InputItem, Item, MessageItem,
-    OutputItem, OutputMessageContent, ReasoningItemContent, ResponseStreamEvent, Role,
-    Tool as WireTool,
+    EasyInputContent, FunctionTool as Tool, FunctionToolCall, InputContent, InputImageContent,
+    InputItem, InputMessage, InputRole, InputTextContent, Item, MessageItem, OutputItem,
+    OutputMessageContent, ReasoningItemContent, ResponseStreamEvent, Role, Tool as WireTool,
 };
 /// Wire types stream fixtures are built from.
 #[cfg(test)]
