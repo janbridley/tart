@@ -23,18 +23,19 @@ fn label(number: usize, text: &str) -> String {
 pub(crate) fn rewind_picker(
     conversation: &Conversation,
     query: String,
-) -> Option<Picker<(usize, String)>> {
+) -> Option<Picker<(usize, Option<String>)>> {
     let turns = conversation.user_turns();
     // The record's first user message sits just past the system prompt, so
     // rewinding there empties the conversation: a `/clear` into a fresh file.
-    let start_row = (turns.first()?.0, String::new());
+    let start_row = (turns.first()?.0, None);
     let mut picks: Vec<_> = turns
         .into_iter()
         .enumerate()
         .filter(|(_, (_, text))| !synthetic(text))
         .map(|(number, (start, text))| {
-            let label = label(number + 1, &text);
-            ((start, text), label)
+            let preview = if text.trim().is_empty() { "[image attachment]" } else { &text };
+            let label = label(number + 1, preview);
+            ((start, Some(text)), label)
         })
         .collect();
     // Newest first: the closest rewind point leads the unfiltered list.

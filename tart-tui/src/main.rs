@@ -286,7 +286,12 @@ fn run(
                         pane.start_turn(agent, false, &transcript, &wake);
                     }
                 }
-                Some(PaneEvent::Submit(line)) => match line.trim() {
+                Some(PaneEvent::PasteClipboard) => match clipboard::Paste::from_clipboard() {
+                    Ok(clipboard::Paste::Image(image)) => pane.stage_image(image),
+                    Ok(clipboard::Paste::Text(text)) => pane.on_paste(&text),
+                    Err(error) => pane.note(format!("clipboard: {error}")),
+                },
+                Some(PaneEvent::Submit(draft)) => match draft.text.trim() {
                     // Clear the display and the model's memory of the session
                     "/clear" => {
                         pane.clear();
@@ -314,7 +319,7 @@ fn run(
                         }
                     }
                     // Stop one subagent without stopping anything else.
-                    _ if let Some(arg) = line.trim().strip_prefix("/stop") => {
+                    _ if let Some(arg) = draft.text.trim().strip_prefix("/stop") => {
                         match arg.trim().parse::<u64>() {
                             Ok(id) => {
                                 agents.cancel(AgentId::from(id));
@@ -338,7 +343,7 @@ fn run(
                         pane.note(format!("subagents: {listed}"));
                     }
                     // Observe one subagent by swapping in its view temporarily.
-                    _ if let Some(arg) = line.trim().strip_prefix("/agent") => {
+                    _ if let Some(arg) = draft.text.trim().strip_prefix("/agent") => {
                         match arg.trim().parse::<u64>() {
                             Ok(id) => match agents.task(AgentId::from(id)) {
                                 Some(task) => pane.observe(AgentId::from(id), &task),
@@ -349,21 +354,21 @@ fn run(
                     }
                     // A submitted `/resume` line means the chooser was closed;
                     // it opens by itself while the line is being typed.
-                    _ if file_mentions::is_command(line.trim(), "/resume") => {
+                    _ if file_mentions::is_command(draft.text.trim(), "/resume") => {
                         pane.note("type /resume and pick a session as you type");
                     }
                     // A submitted `/rewind` line means the chooser was closed;
                     // it opens by itself while the line is being typed.
-                    _ if file_mentions::is_command(line.trim(), "/rewind") => {
+                    _ if file_mentions::is_command(draft.text.trim(), "/rewind") => {
                         pane.note("type /rewind and pick a turn as you type");
                     }
                     // A submitted `/model` line means the chooser was closed;
                     // it opens by itself while the line is being typed.
-                    _ if file_mentions::is_command(line.trim(), "/model") => {
+                    _ if file_mentions::is_command(draft.text.trim(), "/model") => {
                         pane.note("type /model and pick an agent as you type");
                     }
                     // Set how hard the model reasons.
-                    _ if let Some(arg) = line.trim().strip_prefix("/effort") => {
+                    _ if let Some(arg) = draft.text.trim().strip_prefix("/effort") => {
                         let arg = arg.trim();
                         match effort_of(arg) {
                             Some(effort) => {
@@ -381,7 +386,7 @@ fn run(
                         let on = !pane.is_plan();
                         pending_plan = pane.set_plan(agent, &mut transcript, on)?;
                     }
-                    _ if line.trim().starts_with('/') => {
+                    _ if draft.text.trim().starts_with('/') => {
                         let commands = if agent.mode() == ChatMode::Chat {
                             "/clear /rewind /resume /model /effort /perf /quit"
                         } else {
@@ -389,16 +394,17 @@ fn run(
                         };
                         pane.note(format!(
                             "unknown command {} · {commands}",
-                            line.split_whitespace().next().unwrap_or_default()
+                            draft.text.split_whitespace().next().unwrap_or_default()
                         ));
                     }
                     _ => {
                         // A queued message drains into the record ahead of the
                         // fresh submit, joining its turn.
                         // An `ultrathink` in the line or the queue boosts this one turn.
-                        let ultrathink = line.contains(ULTRATHINK) || pane.queue_has_ultrathink();
+                        let ultrathink =
+                            draft.text.contains(ULTRATHINK) || pane.queue_has_ultrathink();
                         pane.drain_queued(&transcript, &cwd)?;
-                        pane.submit_text(&transcript, &line, &cwd)?;
+                        pane.record_draft(&transcript, draft, &cwd)?;
                         session.record(&transcript)?;
                         pane.start_turn(agent, ultrathink, &transcript, &wake);
                     }
@@ -471,17 +477,15 @@ fn run(
                             },
                         );
                     }
-                    // Attachments are cut back to the line the user typed, so
-                    // a resubmit does not attach them twice.
-                    pane.set_draft(attachments::strip_attachments(&draft));
                     // The restored draft is the turn the numbering continues from
-                    let base = if draft.is_empty() {
-                        "rewound to start of session · new session from here".to_string()
-                    } else {
+                    let base = if let Some(draft) = draft {
+                        pane.set_draft(draft);
                         format!(
                             "rewound to turn {} · new session from here",
                             transcript.user_turns().len() + 1
                         )
+                    } else {
+                        "rewound to start of session · new session from here".to_string()
                     };
                     let suffix = match running.len() {
                         0 => String::new(),

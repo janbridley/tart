@@ -20,7 +20,7 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::Sender;
 use std::time::Instant;
 use tart_agents::{
-    AGENT_TOOL, Agent, AgentId, Agents, ChatMode, MAIN, Progress, ReasoningEffort,
+    AGENT_TOOL, Agent, AgentId, Agents, ChatMode, ImageAttachment, MAIN, Progress, ReasoningEffort,
     Transcript as Conversation, TurnHandle, prompts,
     usage::{Dollars, Money},
 };
@@ -68,10 +68,33 @@ const PLAN_RULE: Color = Color::Yellow;
 /// The copy cursor and the editor caret are the cell under them, inverted.
 const CURSOR_STYLE: Style = Style::new().add_modifier(Modifier::REVERSED);
 
+#[derive(Debug, PartialEq)]
+pub(crate) struct Draft {
+    pub(crate) text: String,
+    pub(crate) images: Vec<ImageAttachment>,
+}
+
+impl Draft {
+    fn label(&self) -> String {
+        ImageAttachment::describe(&self.text, self.images.len())
+    }
+}
+
+#[cfg(test)]
+impl From<&str> for Draft {
+    fn from(text: &str) -> Self {
+        Self {
+            text: text.to_string(),
+            images: Vec::new(),
+        }
+    }
+}
+
 /// Key results the pane cannot handle itself.
 #[derive(Debug, PartialEq)]
 pub enum PaneEvent {
-    Submit(String),
+    Submit(Draft),
+    PasteClipboard,
     /// A manual command the user types, ready to run unsandboxed.
     Command(String),
     /// Text chosen in copy mode, ready for the clipboard.
@@ -82,7 +105,7 @@ pub enum PaneEvent {
     /// back to `start` and restore `draft` to the composer.
     Rewind {
         start: usize,
-        draft: String,
+        draft: Option<Draft>,
     },
     /// An agent picked in the `/model` chooser, ready to switch to.
     Model(AgentChoice),
@@ -131,7 +154,7 @@ pub(crate) enum Popup {
     /// The `/model` chooser over configured agents.
     Models(Picker<AgentChoice>),
     /// The `/rewind` chooser over this conversation's user turns.
-    Turns(Picker<(usize, String)>),
+    Turns(Picker<(usize, Option<String>)>),
 }
 
 impl Popup {
@@ -206,6 +229,7 @@ struct ManualCommand {
 pub struct Pane {
     /// Input interface for the `Pane`.
     prompt: Editor,
+    images: Vec<ImageAttachment>,
     /// Conversation history.
     transcript: Transcript,
     /// A `CopyCursor` in copymode, or `None` otherwise.
@@ -247,7 +271,7 @@ pub struct Pane {
     /// A manual command in flight, holding the purple frame until its output lands.
     manual: Option<ManualCommand>,
     /// The messages queued while a turn runs.
-    queued: VecDeque<String>,
+    queued: VecDeque<Draft>,
     /// The finished subagents whose reports await delivery.
     ///
     /// All pending reports deliver together as one message, unless a `wait`
@@ -361,7 +385,7 @@ impl Pane {
             Some(Popup::Models(picker)) => {
                 if let Some(choice) = picker.selected() {
                     let choice = choice.clone();
-                    self.clear_prompt();
+                    self.prompt.clear();
                     return Some(PaneEvent::Model(choice));
                 }
             }
@@ -372,6 +396,13 @@ impl Pane {
                     && let Some((start, draft)) = picker.selected().cloned()
                 {
                     self.clear_prompt();
+                    let draft = draft.map(|text| Draft {
+                        text,
+                        images: self
+                            .conversation
+                            .as_ref()
+                            .map_or_else(Vec::new, |c| c.user_images(start)),
+                    });
                     return Some(PaneEvent::Rewind { start, draft });
                 }
             }
@@ -434,6 +465,11 @@ impl Pane {
                 // the hint row; the composer claims no ctrl+arrow of its own.
                 KeyCode::Left if self.observing.is_some() => self.observing = None,
                 KeyCode::Char('u') => self.clear_prompt(),
+                KeyCode::Char('v')
+                    if self.observing.is_none() && !matches!(self.mode, Mode::Bang) =>
+                {
+                    return Some(PaneEvent::PasteClipboard);
+                }
                 // The rendered row's edges, crossing onto the neighboring row
                 // when already at one.
                 KeyCode::Char('a') => self.prompt.home(),
@@ -485,8 +521,9 @@ impl Pane {
                 if file_mentions::is_command(trimmed, "/agent") {
                     return self.submit();
                 }
-                if !trimmed.is_empty() && !trimmed.starts_with('/') {
-                    self.queue_message(text);
+                if (!trimmed.is_empty() || !self.images.is_empty()) && !trimmed.starts_with('/') {
+                    let images = std::mem::take(&mut self.images);
+                    self.queue_message(Draft { text, images });
                     self.clear_prompt();
                     self.prompt.forget_undo();
                 }
@@ -530,6 +567,11 @@ impl Pane {
             // An empty draft's backspace leaves the mode instead of deleting.
             KeyCode::Backspace if matches!(self.mode, Mode::Bang) && self.draft_is_empty() => {
                 self.mode = Mode::Default;
+            }
+            KeyCode::Backspace
+                if self.prompt.lines.iter().all(String::is_empty) && !self.images.is_empty() =>
+            {
+                self.images.pop();
             }
             KeyCode::Backspace => self.prompt.backspace(),
             KeyCode::Left => self.prompt.left(),
@@ -813,8 +855,8 @@ impl Pane {
     fn queued_text(&self, width: u16) -> Option<String> {
         let front = self.queued.front()?;
         let message = match self.queued.len() {
-            1 => front.clone(),
-            more => format!("{front} (+{})", more - 1),
+            1 => front.label(),
+            more => format!("{} (+{})", front.label(), more - 1),
         };
         queued_rule_text(&message, width as usize)
     }
@@ -826,6 +868,7 @@ impl Pane {
         self.usage = None;
         self.child_tokens = 0;
         self.queued.clear();
+        self.images.clear();
         self.reports.clear();
         self.plan_ready = false;
         self.slots = Default::default();
@@ -845,17 +888,17 @@ impl Pane {
 
     /// Take a submitted line into the conversation: attach outside-sandbox
     /// mentions, surface their notes, and record the user message.
-    pub fn submit_text(
+    pub fn record_draft(
         &mut self,
         transcript: &Conversation,
-        line: &str,
+        draft: Draft,
         cwd: &Path,
     ) -> anyhow::Result<()> {
-        let (message, notes) = attachments::attach_mentions(line, cwd);
+        let (message, notes) = attachments::attach_mentions(&draft.text, cwd);
         for note in notes {
             self.note(note);
         }
-        transcript.push_user(message)
+        transcript.push_user_with_images(message, draft.images)
     }
 
     /// Begin a response, retiring the previous turn's thinking box, and run the turn
@@ -951,8 +994,8 @@ impl Pane {
     /// Queue `text` for the next turn, interrupting the running one: the
     /// interrupted turn ends cancelled, and the front end requeues the
     /// messages when it does.
-    fn queue_message(&mut self, text: String) {
-        self.queued.push_back(text);
+    fn queue_message(&mut self, draft: Draft) {
+        self.queued.push_back(draft);
         self.control.cancel();
     }
 
@@ -1009,16 +1052,18 @@ impl Pane {
 
     /// Whether the front queued message holds `ultrathink`.
     pub fn queue_has_ultrathink(&self) -> bool {
-        self.queued.front().is_some_and(|text| text.contains(ULTRATHINK))
+        self.queued
+            .front()
+            .is_some_and(|draft| draft.text.contains(ULTRATHINK))
     }
 
     /// Echo and record the front queued message, if one waits, reporting
     /// whether it fired: the record half of the requeue, shared by a fresh
     /// submit whose turn the message joins.
     pub fn drain_queued(&mut self, transcript: &Conversation, cwd: &Path) -> anyhow::Result<bool> {
-        if let Some(text) = self.queued.pop_front() {
-            self.echo(&text);
-            self.submit_text(transcript, &text, cwd)?;
+        if let Some(draft) = self.queued.pop_front() {
+            self.echo(&draft.label());
+            self.record_draft(transcript, draft, cwd)?;
             return Ok(true);
         }
         Ok(false)
@@ -1043,14 +1088,19 @@ impl Pane {
 
     /// Move every queued message into the composer as editable text
     pub fn spill_queued(&mut self) {
-        let text = itertools::join(self.queued.drain(..), "\n");
-        if text.is_empty() {
-            return;
+        let text = itertools::join(
+            self.queued.drain(..).filter_map(|draft| {
+                self.images.extend(draft.images);
+                (!draft.text.is_empty()).then_some(draft.text)
+            }),
+            "\n",
+        );
+        if !text.is_empty() {
+            if !self.prompt.text().is_empty() {
+                self.prompt.new_line();
+            }
+            self.prompt.insert_str(&text);
         }
-        if !self.prompt.text().is_empty() {
-            self.prompt.new_line();
-        }
-        self.prompt.insert_str(&text);
     }
 
     /// Sync the bang-mode completion for the argument under the caret: an open
@@ -1083,7 +1133,8 @@ impl Pane {
     /// Echo the draft into the transcript and clear it.
     fn submit(&mut self) -> Option<PaneEvent> {
         let text = self.prompt.text();
-        if text.trim().is_empty() {
+        let trimmed = text.trim();
+        if trimmed.is_empty() && self.images.is_empty() {
             // An empty draft in plan mode approves the plan that just landed.
             if matches!(self.mode, Mode::Plan) && self.plan_ready {
                 return Some(PaneEvent::Approve);
@@ -1091,6 +1142,11 @@ impl Pane {
             return None;
         }
         let bang = matches!(self.mode, Mode::Bang);
+        let images = if trimmed.starts_with('/') {
+            Vec::new()
+        } else {
+            std::mem::take(&mut self.images)
+        };
         // A submitted command leaves `!` mode; a planning message keeps planning.
         self.leave_bang();
         self.plan_ready = false;
@@ -1101,8 +1157,9 @@ impl Pane {
             // and what it records both land with the framed output.
             return Some(PaneEvent::Command(text));
         }
-        self.echo(&text);
-        Some(PaneEvent::Submit(text))
+        let draft = Draft { text, images };
+        self.echo(&draft.label());
+        Some(PaneEvent::Submit(draft))
     }
 
     /// Echo a submitted line into the transcript, as [`Pane::submit`] renders it.
@@ -1148,12 +1205,13 @@ impl Pane {
 
     /// Whether every line of the draft is empty, i.e. nothing is typed yet.
     fn draft_is_empty(&self) -> bool {
-        self.prompt.lines.iter().all(String::is_empty)
+        self.images.is_empty() && self.prompt.lines.iter().all(String::is_empty)
     }
 
     /// Empty the draft, leaving the manual-command mode with it.
     fn clear_prompt(&mut self) {
         self.prompt.clear();
+        self.images.clear();
         self.leave_bang();
     }
 
@@ -1165,9 +1223,15 @@ impl Pane {
     }
 
     /// Replace the draft with a rewound message, back for editing.
-    pub fn set_draft(&mut self, text: &str) {
+    pub fn set_draft(&mut self, draft: Draft) {
         self.clear_prompt();
-        self.prompt.insert_str(text);
+        self.prompt
+            .insert_str(attachments::strip_attachments(&draft.text));
+        self.images = draft.images;
+    }
+
+    pub fn stage_image(&mut self, image: ImageAttachment) {
+        self.images.push(image);
     }
 
     /// Render into the granted area: transcript, rule, prompt, rule.
@@ -1267,6 +1331,18 @@ impl Pane {
     ) {
         // Queued snippet reads the queue before `sync` borrows the transcript
         let queued = self.queued_text(bar_top.width);
+        let top_status = if self.images.is_empty()
+            || self.copy.is_some()
+            || self.observing.is_some()
+        {
+            queued
+        } else {
+            let images = ImageAttachment::describe("", self.images.len());
+            Some(match queued {
+                Some(queued) => ellipsize(&format!("{images} {queued}"), bar_top.width as usize),
+                None => images,
+            })
+        };
         // Wrap only what is new at an unchanged width, or rewrap if width
         // changed. While a subagent is observed, its view takes the main
         // conversation's place.
@@ -1298,7 +1374,7 @@ impl Pane {
             let pos = (area.x + cursor.col as u16, area.y + (cursor.row - top) as u16);
             invert(buf, pos);
         }
-        queued_rule(buf, bar_top, queued.as_deref());
+        queued_rule(buf, bar_top, top_status.as_deref());
         if let Some(perf) = &self.perf {
             // Replace the statusline with the perf counters
             let line = Line::from(Span::styled(format!("{perf} · {} rows", rows.len()), DIM_STYLE));
@@ -1739,7 +1815,7 @@ mod tests {
         pane.type_keys("/agent 3");
         assert_eq!(
             pane.on_key(key(KeyCode::Enter, KeyModifiers::NONE)),
-            Some(PaneEvent::Submit("/agent 3".to_string()))
+            Some(PaneEvent::Submit("/agent 3".into()))
         );
         for waitlisted in ["/stop 3", "/agents"] {
             pane.type_keys(waitlisted);
@@ -1816,6 +1892,43 @@ mod tests {
         assert_eq!(token_count(999_999_999), "999.9 M");
     }
 
+    #[test]
+    fn image_draft_survives_queue_and_rewind() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("test image.png");
+        image::save_buffer(&path, &[255, 0, 0, 255], 1, 1, image::ColorType::Rgba8).unwrap();
+        let mut pane = Pane::default();
+        let conversation = Conversation::new().unwrap();
+        pane.set_conversation(&conversation);
+
+        assert_eq!(
+            pane.on_key(key(KeyCode::Char('v'), KeyModifiers::CONTROL)),
+            Some(PaneEvent::PasteClipboard)
+        );
+        pane.stage_image(ImageAttachment::try_from(path.as_path()).unwrap());
+        let enter = key(KeyCode::Enter, KeyModifiers::NONE);
+        assert!(render(&mut pane, (60, 8)).contains("[1 image]"));
+        std::fs::remove_file(&path).unwrap();
+
+        pane.set_generating(true);
+        assert_eq!(pane.on_key(enter), None);
+        assert_eq!(pane.images, [] as [ImageAttachment; 0]);
+        assert!(pane.drain_queued(&conversation, dir.path()).unwrap());
+        pane.set_generating(false);
+        assert_eq!(conversation.user_images(1).len(), 1);
+
+        pane.type_keys("/rewind");
+        let Some(PaneEvent::Rewind { start, draft: Some(draft) }) = pane.on_key(enter) else {
+            panic!("the picker should restore the image-only turn");
+        };
+        assert_eq!(draft.text, "");
+        assert_eq!(draft.images, conversation.user_images(start));
+        conversation.rewind(start);
+        pane.set_draft(draft);
+        pane.on_key(key(KeyCode::Backspace, KeyModifiers::NONE));
+        assert_eq!(pane.on_key(enter), None);
+    }
+
     /// The bottom rule carries the token gauge; plain until usage arrives,
     /// and `perf` still overrides it.
     #[test]
@@ -1883,7 +1996,7 @@ mod tests {
         // Enter queues and clears; nothing echoes into the transcript.
         assert_eq!(pane.on_key(key(KeyCode::Enter, KeyModifiers::NONE)), None);
         assert_eq!(pane.prompt.text(), "");
-        assert_eq!(pane.queued.front(), Some(&"hi".to_string()));
+        assert_eq!(pane.queued.front(), Some(&"hi".into()));
         assert_eq!(pane.transcript.message_texts(), [] as [String; 0]);
 
         // A second message queues behind the first, order kept.
@@ -1892,7 +2005,7 @@ mod tests {
         assert_eq!(pane.prompt.text(), "");
         assert_eq!(
             pane.queued.front(),
-            Some(&"hi".to_string()),
+            Some(&"hi".into()),
             "the first message delivers first: {:?}",
             pane.queued
         );
@@ -1924,8 +2037,8 @@ mod tests {
     fn esc_spills_the_queued_message_into_the_composer() {
         let mut pane = Pane::default();
         pane.set_generating(true);
-        pane.queue_message("one".to_string());
-        pane.queue_message("two".to_string());
+        pane.queue_message("one".into());
+        pane.queue_message("two".into());
         pane.report(AgentId::from(1));
         assert_eq!(
             pane.on_key(key(KeyCode::Esc, KeyModifiers::NONE)),
@@ -1943,7 +2056,7 @@ mod tests {
     fn alt_up_spills_the_queue_into_the_composer() {
         let mut pane = Pane::default();
         pane.set_generating(true);
-        pane.queue_message("one".to_string());
+        pane.queue_message("one".into());
         pane.on_key(key(KeyCode::Up, KeyModifiers::ALT));
         assert_eq!(pane.prompt.text(), "one");
         assert!(pane.queued.is_empty());
@@ -1951,7 +2064,7 @@ mod tests {
         // An edit, then Enter: the draft re-queues as the waiting message.
         pane.on_paste(" now two");
         assert_eq!(pane.on_key(key(KeyCode::Enter, KeyModifiers::NONE)), None);
-        assert_eq!(pane.queued.front(), Some(&"one now two".to_string()));
+        assert_eq!(pane.queued.front(), Some(&"one now two".into()));
         assert_eq!(pane.prompt.text(), "");
 
         // A spill onto a non-empty draft lands on a fresh line, and the chord
@@ -1970,7 +2083,7 @@ mod tests {
         }
         assert_eq!(
             pane.on_key(key(KeyCode::Enter, KeyModifiers::NONE)),
-            Some(PaneEvent::Submit("hello".to_string()))
+            Some(PaneEvent::Submit("hello".into()))
         );
         pane.on_key(key(KeyCode::Char('y'), KeyModifiers::CONTROL));
         assert_eq!(pane.prompt.text(), "");
@@ -2146,7 +2259,7 @@ mod tests {
         pane.transcript.append("partial");
         pane.transcript.toggle_thinking(); // reveal the run
         assert!(render(&mut pane, (60, 10)).contains("doomed"));
-        pane.queue_message("go faster".to_string());
+        pane.queue_message("go faster".into());
 
         // The interrupted turn ends; the requeue fires on its terminal event.
         pane.set_generating(false);
@@ -2323,7 +2436,7 @@ mod tests {
         pane.on_paste("what about the tests?");
         assert_eq!(
             pane.on_key(key(KeyCode::Enter, KeyModifiers::NONE)),
-            Some(PaneEvent::Submit("what about the tests?".to_string()))
+            Some(PaneEvent::Submit("what about the tests?".into()))
         );
         assert!(pane.is_plan(), "a planning message keeps planning");
 
@@ -2501,12 +2614,12 @@ mod tests {
     fn esc_cancels_a_manual_command_without_spilling_the_queue() {
         let mut pane = Pane::default();
         pane.manual_running(Some("cargo build".to_string()));
-        pane.queue_message("meanwhile".to_string());
+        pane.queue_message("meanwhile".into());
         assert_eq!(
             pane.on_key(key(KeyCode::Esc, KeyModifiers::NONE)),
             Some(PaneEvent::Cancel)
         );
-        assert_eq!(pane.queued.front(), Some(&"meanwhile".to_string()));
+        assert_eq!(pane.queued.front(), Some(&"meanwhile".into()));
         // The run is still in flight; its framed output lands when it does.
         assert!(render(&mut pane, (40, 8)).contains("[ ! cargo build ]"));
     }
@@ -2700,7 +2813,7 @@ mod tests {
         let idle = render(&mut pane, (60, 8));
         assert!(!idle.contains("queued:"), "{idle}");
 
-        pane.queue_message("update feature XYZ".to_string());
+        pane.queue_message("update feature XYZ".into());
         let screen = render(&mut pane, (60, 8));
         assert!(screen.contains("queued: 'update feature XYZ'"), "{screen}");
         // The snippet sits in the rule: dashes run right up to it.
@@ -2709,7 +2822,7 @@ mod tests {
 
         // A freed slot takes the next message.
         pane.queued.pop_front(); // the requeue drains the slot
-        pane.queue_message("actually, stop".to_string());
+        pane.queue_message("actually, stop".into());
         let screen = render(&mut pane, (60, 8));
         assert!(screen.contains("queued: 'actually, stop'"), "{screen}");
         assert!(!screen.contains("XYZ"), "{screen}");
@@ -2851,11 +2964,11 @@ mod tests {
             pane.on_key(key(KeyCode::Enter, KeyModifiers::NONE)),
             Some(PaneEvent::Rewind {
                 start: 3,
-                draft: "now add tests".to_string()
+                draft: Some("now add tests".into())
             })
         );
         assert_eq!(pane.prompt.text(), "");
-        pane.set_draft("now add tests");
+        pane.set_draft("now add tests".into());
         assert_eq!(pane.prompt.text(), "now add tests");
 
         // Esc closes the chooser; the draft survives. Reopened, a generating
@@ -3075,7 +3188,7 @@ mod tests {
         render(&mut pane, (2, 1));
         render(&mut pane, (1, 0));
         // A queued message renders (or skips) at every size too.
-        pane.queue_message("queued up".to_string());
+        pane.queue_message("queued up".into());
         render(&mut pane, (6, 3));
         render(&mut pane, (2, 1));
         render(&mut pane, (1, 0));
