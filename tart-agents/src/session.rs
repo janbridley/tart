@@ -437,13 +437,13 @@ mod tests {
             .push_user_with_images(String::new(), vec![image.clone()])
             .unwrap();
         transcript
-            .push_user_with_images("Describe it".to_string(), vec![image.clone()])
+            .push_user_with_images("Describe it".to_string(), vec![image.clone(), image.clone()])
             .unwrap();
 
         let mut session = Session::start(root.path(), project);
         session.record(&transcript).unwrap();
         let (path, title) = list(root.path(), project).unwrap().remove(0);
-        assert_eq!(title, "[1 image]");
+        assert_eq!(title, "[image attachment]");
         let (resumed, _) = session.reopen(&path).unwrap();
         assert_eq!(resumed.request_items(), transcript.request_items());
         assert_eq!(
@@ -462,7 +462,7 @@ mod tests {
         assert_eq!(items[2]["content"][0]["text"], "Describe it");
         assert_eq!(items[2]["content"][1]["type"], "input_image");
         assert!(resumed.replay().iter().any(|event| {
-            matches!(event, Progress::User(text) if text == "Describe it\n[1 image]")
+            matches!(event, Progress::User(text) if text == "Describe it\n[2 image attachments]")
         }));
     }
 

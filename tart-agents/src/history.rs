@@ -233,6 +233,15 @@ impl Transcript {
             .collect()
     }
 
+    /// Count the image parts in a recorded user turn.
+    #[inline]
+    pub fn user_image_count(&self, index: usize) -> usize {
+        self.locked()
+            .get(index)
+            .and_then(|line| line.item.user_message())
+            .map_or(0, |message| message.image_count())
+    }
+
     /// Record the assistant's final answer for the current turn.
     #[inline]
     pub fn push_assistant(&self, text: String) -> anyhow::Result<()> {

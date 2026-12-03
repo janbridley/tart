@@ -62,8 +62,11 @@ impl ImageAttachment {
         if count == 0 {
             return text.to_string();
         }
-        let images = if count == 1 { "image" } else { "images" };
-        let label = format!("[{count} {images}]");
+        let label = if count == 1 {
+            "[image attachment]".to_string()
+        } else {
+            format!("[{count} image attachments]")
+        };
         if text.trim().is_empty() {
             label
         } else {

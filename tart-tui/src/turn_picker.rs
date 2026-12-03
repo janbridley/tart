@@ -1,6 +1,6 @@
 //! Rewind-point picker, triggered via `/rewind`.
 
-use tart_agents::Transcript as Conversation;
+use tart_agents::{ImageAttachment, Transcript as Conversation};
 
 use crate::file_mentions::Picker;
 use crate::pane::{ONE_LINE_CAP, clip_line};
@@ -33,8 +33,14 @@ pub(crate) fn rewind_picker(
         .enumerate()
         .filter(|(_, (_, text))| !synthetic(text))
         .map(|(number, (start, text))| {
-            let preview = if text.trim().is_empty() { "[image attachment]" } else { &text };
-            let label = label(number + 1, preview);
+            let label = if text.trim().is_empty() {
+                label(
+                    number + 1,
+                    &ImageAttachment::describe("", conversation.user_image_count(start)),
+                )
+            } else {
+                label(number + 1, &text)
+            };
             ((start, Some(text)), label)
         })
         .collect();

@@ -1905,9 +1905,12 @@ mod tests {
             pane.on_key(key(KeyCode::Char('v'), KeyModifiers::CONTROL)),
             Some(PaneEvent::PasteClipboard)
         );
-        pane.stage_image(ImageAttachment::try_from(path.as_path()).unwrap());
+        let image = ImageAttachment::try_from(path.as_path()).unwrap();
+        pane.stage_image(image.clone());
         let enter = key(KeyCode::Enter, KeyModifiers::NONE);
-        assert!(render(&mut pane, (60, 8)).contains("[1 image]"));
+        assert!(render(&mut pane, (60, 8)).contains("[image attachment]"));
+        pane.stage_image(image);
+        assert!(render(&mut pane, (60, 8)).contains("[2 image attachments]"));
         std::fs::remove_file(&path).unwrap();
 
         pane.set_generating(true);
@@ -1915,9 +1918,10 @@ mod tests {
         assert_eq!(pane.images, [] as [ImageAttachment; 0]);
         assert!(pane.drain_queued(&conversation, dir.path()).unwrap());
         pane.set_generating(false);
-        assert_eq!(conversation.user_images(1).len(), 1);
+        assert_eq!(conversation.user_images(1).len(), 2);
 
         pane.type_keys("/rewind");
+        assert!(render(&mut pane, (60, 12)).contains("1  [2 image attachments]"));
         let Some(PaneEvent::Rewind { start, draft: Some(draft) }) = pane.on_key(enter) else {
             panic!("the picker should restore the image-only turn");
         };
@@ -1925,6 +1929,8 @@ mod tests {
         assert_eq!(draft.images, conversation.user_images(start));
         conversation.rewind(start);
         pane.set_draft(draft);
+        pane.on_key(key(KeyCode::Backspace, KeyModifiers::NONE));
+        assert!(render(&mut pane, (60, 8)).contains("[image attachment]"));
         pane.on_key(key(KeyCode::Backspace, KeyModifiers::NONE));
         assert_eq!(pane.on_key(enter), None);
     }
