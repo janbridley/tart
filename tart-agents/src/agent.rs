@@ -411,8 +411,9 @@ impl Agent {
                         if !self.control.cancelled(&mut cancel_rx) {
                             continue;
                         }
-                        // Esc won: dropping the stream keeps what it streamed.
-                        transcript.push_answer(&answer);
+                        // Keep finished reasoning and the full text streamed so far.
+                        items.retain(|item| matches!(item, InputItem::Item(Item::Reasoning(_))));
+                        transcript.push_round(items, &answer, Vec::new());
                         return terminate_and_log(on_progress, Progress::Cancelled);
                     }
                     Either::Left((item, _)) => item,
@@ -557,15 +558,8 @@ impl Agent {
                 };
                 exchanges.push((call, kept));
             }
-            // A round cut short before its first executed call records only the
-            // partial answer: its calls would have no outputs to pair with, and
-            // the retried round delivers its items again. Calls skipped after
-            // the first one ran are left out of the record by `push_round`.
-            if exchanges.is_empty() {
-                transcript.push_answer(&answer);
-            } else {
-                transcript.push_round(items, &answer, exchanges);
-            }
+            // The record keeps finished reasoning even if cancellation skipped every call.
+            transcript.push_round(items, &answer, exchanges);
             if self.control.cancelled(&mut cancel_rx) {
                 // The turn stops here, keeping the rounds recorded so far.
                 return terminate_and_log(on_progress, Progress::Cancelled);
@@ -770,12 +764,25 @@ mod tests {
     /// [`Progress::Cancelled`], with nothing recorded after it: what an
     /// interrupted turn leaves behind for the front end to requeue onto.
     #[test]
-    fn cancel_mid_stream_keeps_the_partial_answer() {
+    fn cancel_mid_stream_keeps_finished_reasoning_and_partial_answer() {
         let transcript = primed("tell me a story");
 
         // One round streams a partial answer, then parks: the stream never
         // ends on its own, so only a cancel can end the turn.
-        let agent = scripted(vec![vec![delta("Once upon"), delta(" a time")]], true);
+        let reasoning = serde_json::json!({
+            "type": "reasoning",
+            "id": "rs_0",
+            "summary": [],
+            "encrypted_content": "ciphertext",
+        });
+        let done = serde_json::from_value(serde_json::json!({
+            "type": "response.output_item.done",
+            "sequence_number": 0,
+            "output_index": 0,
+            "item": reasoning,
+        }))
+        .unwrap();
+        let agent = scripted(vec![vec![done, delta("Once upon"), delta(" a time")]], true);
 
         // Esc lands once both fragments have streamed, so the cancel wakes
         // the parked select with the partial already in hand.
@@ -809,10 +816,12 @@ mod tests {
             1
         );
 
-        // The partial answer is recorded: the user turn, then it, then nothing.
+        // The next request replays finished reasoning followed by the partial answer.
         let items = serde_json::to_value(transcript.request_items()).unwrap();
-        assert_eq!(items.as_array().map(Vec::len), Some(3));
-        assert_eq!(items[2]["content"], "Once upon a time");
+        assert_eq!(items.as_array().map(Vec::len), Some(4));
+        assert_eq!(items[2]["id"], reasoning["id"]);
+        assert_eq!(items[2]["encrypted_content"], reasoning["encrypted_content"]);
+        assert_eq!(items[3]["content"], "Once upon a time");
     }
 
     /// A stream that delivers nothing and closes drops its round; the retry

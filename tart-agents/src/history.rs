@@ -191,13 +191,6 @@ impl Transcript {
         Ok(())
     }
 
-    /// Record the answer a round streamed, when it streamed one at all.
-    pub(crate) fn push_answer(&self, answer: &str) {
-        if !answer.is_empty() {
-            self.push(message(Role::Assistant, answer.to_string()));
-        }
-    }
-
     /// Append one item, stamped with the moment of its recording.
     fn push(&self, item: InputItem) {
         self.locked().push(RecordLine::fresh(item));

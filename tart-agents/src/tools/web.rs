@@ -1,11 +1,6 @@
-//! The web tools: `search` and `fetch`.
-//!
-//! These are the only tools that run **outside** the seatbelt sandbox.
-//! `search` shells out to the locally installed ddgs CLI, which writes structured
-//! JSON we render. `fetch` uses native http via `reqwest`, which pre-processes HTML to
-//! surface LaTeX equations and then extracts the article body via `rs-trafilatura.`
-//! PDFs are read via `poppler` and OCR'd using `tesseract` if necessary.
+//! Search with ddgs and fetch web pages or PDFs outside the shell sandbox.
 
+use std::fs::Permissions;
 use std::io::{Read as _, Write as _};
 use std::iter::successors;
 use std::os::unix::fs::PermissionsExt as _;
@@ -13,7 +8,6 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
 use std::sync::LazyLock;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use anyhow::Context as _;
@@ -21,77 +15,59 @@ use reqwest::Url;
 use reqwest::blocking::Client;
 use reqwest::redirect::Policy as Redirects;
 
-use crate::backends::{FunctionToolCall, Tool};
+use crate::backends::Tool;
 
 use super::{
-    CancelToken, WatchedRun, bounded, combined_output, create_private, misuse, parse_arguments,
-    run_watched, string_field, tool, traced,
+    CancelToken, ToolOutput, bounded, combined_output, parse_arguments, run_watched, string_field,
+    tool,
 };
-use crate::Progress;
 
 /// The destination policy for requests.
 mod egress;
-use egress::{PublicDns, check_destination};
-
 mod preprocessing;
-
 mod search;
 
-pub(super) use search::run_search;
+use egress::{PublicDns, check_destination};
 pub(crate) use search::search;
+pub(super) use search::{parse_search, run_search};
 
 use dom_query::Document;
 use preprocessing::math_to_text;
 
-/// The total budget for one fetch: connect, redirects, and body, enforced by
-/// the client rather than a watchdog now the transport is in-process.
+/// The total budget for a fetch's connection, redirects, and body.
 const FETCH_TIMEOUT: Duration = Duration::from_secs(40);
-
 /// Hops one fetch will follow before giving up.
 const MAX_REDIRECTS: usize = 5;
+/// The maximum downloaded response size in bytes.
+const DOWNLOAD_CAP: usize = 32 * 1024 * 1024;
+/// The maximum response size accepted for article extraction.
+const EXTRACT_CAP: usize = 5 * 1024 * 1024;
+/// Bytes of a non-PDF body handed back inline.
+const RAW_MAX_BYTES: usize = 2_000_000;
+/// Maximum tag-nesting depth before a body is rejected as pathological.
+const NESTING_CAP: usize = 1_000;
+/// Maximum `colspan` or `rowspan` accepted for article extraction.
+const TABLE_SPAN_CAP: usize = 1_000;
 
 /// Pages one fetch will read from a PDF.
 const PDF_MAX_PAGES: usize = 60;
-
-/// Thin (probably scanned) pages one fetch will OCR, at roughly 1.5s each.
+/// Bytes of PDF text returned to the model, keeping whole pages where they fit.
+const PDF_MAX_BYTES: usize = 120_000;
+/// Maximum number of pages with thin text layers to process with OCR.
 const PDF_OCR_PAGES: usize = 20;
-
 /// Fewer alphanumerics than this in a page's text layer marks it scanned.
 const PDF_MIN_ALNUM: usize = 40;
-
-/// Bytes of one PDF the model is handed, pages kept whole where they fit.
-const PDF_MAX_BYTES: usize = 120_000;
-
-/// Bytes searched for the `%PDF-` header, matching poppler's `headerSearchSize`
+/// Bytes searched for the `%PDF-` header, matching Poppler's search window.
 const PDF_HEADER_WINDOW: usize = 1024;
-
-/// Bytes one fetch will download: papers and datasheets run well past a
-/// couple of MB, so the body bounds itself.
-const DOWNLOAD_CAP: usize = 32 * 1024 * 1024;
-
-/// Bytes one extraction will process before refusing. Larger files are very slow.
-const EXTRACT_CAP: usize = 5 * 1024 * 1024;
-
-/// Maximum tag-nesting depth before a body is rejected as pathological.
-const NESTING_CAP: i64 = 1_000;
-
-/// Maximum colspan/rowspan value before a body is rejected.
-const TABLE_SPAN_CAP: usize = 1_000;
-
-/// Bytes of a non-PDF body handed back inline.
-const RAW_MAX_BYTES: usize = 2_000_000;
-
-/// The budget for every poppler/tesseract stage of one PDF.
+/// The time budget for each Poppler or Tesseract invocation.
 const PDF_TIMEOUT: Duration = Duration::from_secs(150);
 
-/// A browser-ish `User-Agent`.
-///
-/// The macOS Safari form from the MDN examples: <https://developer.mozilla.org/en-US/docs/Web/HTTP/Headers/User-Agent>
+/// Safari user agent from <https://developer.mozilla.org/en-US/docs/Web/HTTP/Headers/User-Agent>.
 const USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 \
      (KHTML, like Gecko) Version/17.4 Safari/605.1.15";
 
 /// The fetch tool's definition; the transport is in-process, so it is always offered.
-fn fetch_definition() -> Tool {
+pub(crate) fn fetch() -> Tool {
     tool(
         "fetch",
         "Read one web page as markdown, extracted automatically by the \
@@ -118,24 +94,16 @@ fn fetch_definition() -> Tool {
     )
 }
 
-/// The fetch tool; always offered: the reader runs in-process, no CLI needed.
-#[must_use]
-pub(crate) fn fetch() -> Tool {
-    fetch_definition()
-}
-
 /// One parsed fetch tool call.
 #[derive(Debug)]
 pub(super) struct Fetch {
     /// The URL to read, validated before anything runs.
-    pub url: String,
+    url: String,
     /// Fetch the URL directly with no local extraction.
-    pub raw: bool,
+    raw: bool,
 }
 
-/// Extract the fields from a fetch tool call's JSON arguments.
-///
-/// `raw` is optional and defaults to local extraction.
+/// Parse a fetch request, defaulting to article extraction.
 pub(super) fn parse_fetch(arguments: &str) -> anyhow::Result<Fetch> {
     let args = parse_arguments(arguments)?;
     Ok(Fetch {
@@ -144,11 +112,7 @@ pub(super) fn parse_fetch(arguments: &str) -> anyhow::Result<Fetch> {
     })
 }
 
-/// Locate a CLI the web tools shell out to: its `TART_*_BIN` override,
-/// `~/.local/bin/<name>` (where `uv tool install` puts it), then `PATH`.
-///
-/// Looked up per call, never cached: the override must take effect from the
-/// moment it is set, tests included.
+/// Find a CLI in the current override, the uv install directory, or PATH, in that order.
 fn tool_binary(override_var: &str, name: &str) -> Option<PathBuf> {
     let pinned = std::env::var_os(override_var).map(PathBuf::from);
     let installed =
@@ -174,9 +138,7 @@ fn is_executable(path: &Path) -> bool {
         .is_ok_and(|meta| meta.is_file() && (meta.permissions().mode() & 0o111) != 0)
 }
 
-/// A command for one of the web binaries: cleared like the sandboxed tools, so
-/// nothing in our environment can reach the child, with only the variables a
-/// CLI needs to run re-added.
+/// Build a CLI command with only HOME, TMPDIR, and PATH from the parent environment.
 fn web_command(binary: &Path) -> Command {
     let mut command = Command::new(binary);
     command.env_clear();
@@ -188,33 +150,8 @@ fn web_command(binary: &Path) -> Command {
     command
 }
 
-/// A fresh path under the system temp directory for one call's scratch file:
-/// a search's ddgs results (ddgs writes them only to a file), a fetched body,
-/// or a rendered page image.
-fn temp_path(tool: &str, extension: &str) -> PathBuf {
-    static CALLS: AtomicU64 = AtomicU64::new(0);
-    let call = CALLS.fetch_add(1, Ordering::Relaxed);
-    std::env::temp_dir().join(format!("tart-{tool}-{}-{call}.{extension}", std::process::id()))
-}
-
-/// An error with its causes on one line.
-fn error_chain(error: &dyn std::error::Error) -> String {
-    successors(Some(error), |error| error.source())
-        .map(ToString::to_string)
-        .collect::<Vec<_>>()
-        .join(": ")
-}
-
-/// The client every fetch shares, built on first use: connection pooling and
-/// the one background thread come with the first fetch and stay for the
-/// process. The build result is cached beside the client, so a failed build
-/// reports the same error every time rather than panicking a lock. Nothing
-/// here can be const: building spawns a thread and installs the TLS provider.
-/// The blocking client hosts its own runtime and panics inside an async one,
-/// so fetch only ever runs on plain threads, never the agent's.
-///
-/// Every name the client dials is resolved through [`PublicDns`], so the addresses
-/// a connection uses are the same ones admitted by the destination policy.
+/// Pool connections and vet DNS answers before connecting.
+/// Use this blocking client on plain threads, outside async runtimes.
 static FETCH_CLIENT: LazyLock<Result<Client, String>> = LazyLock::new(|| {
     // Register a cryptography backend, otherwise reqwest rustls-no-provider panics.
     let _ = rustls::crypto::ring::default_provider().install_default();
@@ -226,11 +163,10 @@ static FETCH_CLIENT: LazyLock<Result<Client, String>> = LazyLock::new(|| {
         .timeout(FETCH_TIMEOUT)
         .no_proxy()
         .build()
-        .map_err(|error| format!("error: {}", error_chain(&error)))
+        .map_err(|error| format!("error: {:#}", anyhow::Error::new(error)))
 });
 
-/// The redirect rule: at most [`MAX_REDIRECTS`] hops, and each hop passes the
-/// same destination check as the first request before it is followed.
+/// Limit redirects and apply the original destination policy to each hop.
 fn redirect_policy() -> Redirects {
     Redirects::custom(|attempt| {
         if let Err(refusal) = check_destination(attempt.url()) {
@@ -249,17 +185,6 @@ fn redirect_policy() -> Redirects {
     })
 }
 
-/// Whether a url's path looks like a PDF: a `.pdf`-named leaf or path segment.
-#[allow(
-    clippy::case_sensitive_file_extension_comparisons,
-    reason = "the leaf is lowercased first, so the extension test is already case-insensitive"
-)]
-fn url_hints_pdf(url: &Url) -> bool {
-    let path = url.path();
-    let leaf = path.rsplit('/').next().unwrap_or_default().to_ascii_lowercase();
-    leaf.ends_with(".pdf") || path.split('/').any(|seg| seg.eq_ignore_ascii_case("pdf"))
-}
-
 /// Whether a body starts like a PDF, in poppler's own header-search window.
 fn is_pdf(body: &[u8]) -> bool {
     body[..body.len().min(PDF_HEADER_WINDOW)]
@@ -267,16 +192,7 @@ fn is_pdf(body: &[u8]) -> bool {
         .any(|window| window == b"%PDF-")
 }
 
-/// A stable plain-text or JSON view of a github.com page, when one exists.
-///
-/// - `github.com/{o}/{r}/blob/{ref}/{path}` -> `raw.githubusercontent.com/{o}/{r}/{ref}/{path}`
-/// - `github.com/{o}/{r}/pull/{n}` -> `api.github.com/repos/{o}/{r}/pulls/{n}`
-/// - `github.com/{o}/{r}/issues/{n}` -> `api.github.com/repos/{o}/{r}/issues/{n}`
-///
-/// `None` for every other URL, including views themselves, so rewrites apply only once.
-///
-/// The view is a parsed URL the caller admits through the destination check
-/// before any request is made with it.
+/// Map GitHub blobs to raw file URLs and pull requests and issues to API URLs.
 fn github_text_view(url: &Url) -> Option<Url> {
     if url.scheme() != "https" || url.host_str()? != "github.com" {
         return None;
@@ -300,32 +216,24 @@ fn github_text_view(url: &Url) -> Option<Url> {
     Url::parse(&view).ok()
 }
 
-/// One successfully downloaded body, with the URL it landed on.
-///
-/// The landing URL is the post-redirect destination (`response.url()`), which
-/// is more accurate for the page-type classifier than the request URL.
-#[derive(Debug, PartialEq)]
+/// Response bytes and the URL reached after redirects.
+#[derive(Debug)]
 struct DownloadedBody {
     /// The response bytes, verified under [`DOWNLOAD_CAP`].
     bytes: Vec<u8>,
-    /// The URL the response actually landed on (after redirects).
-    final_url: String,
+    /// The URL the response actually landed on after redirects.
+    final_url: Url,
 }
 
 impl DownloadedBody {
-    /// Downloads one URL and captures the post-redirect landing URL.
-    ///
-    /// `url` must already be admitted to reach this step.
-    /// Fails on http errors, or if the body exceeds [`DOWNLOAD_CAP`], returning a
-    /// string that gets passed through to the model.
+    /// Download a bounded response from a URL already admitted by [`check_destination`].
     fn try_download(client: &Client, url: &Url) -> Result<Self, String> {
         let response = client
             .get(url.clone())
             .send()
             .and_then(reqwest::blocking::Response::error_for_status)
-            .map_err(|error| format!("error: {}", error_chain(&error)))?;
-        // The landing URL: the response knows where redirects actually went.
-        let final_url = response.url().to_string();
+            .map_err(|error| format!("error: {:#}", anyhow::Error::new(error)))?;
+        let final_url = response.url().clone();
         let mut bytes = Vec::new();
         response
             .take(DOWNLOAD_CAP as u64 + 1)
@@ -337,147 +245,74 @@ impl DownloadedBody {
         Ok(Self { bytes, final_url })
     }
 
-    /// Whether the first kilobyte contains `%PDF-`.
-    fn is_pdf(&self) -> bool {
-        is_pdf(&self.bytes)
-    }
-
-    /// Returns the raw bytes as bounded text, up to [`RAW_MAX_BYTES`].
-    fn raw_text(&self) -> String {
-        body_text(&self.bytes)
-    }
-
-    /// Returns whether the tag nesting is shallow enough to process safely.
-    fn nesting_ok(&self) -> bool {
-        let html = String::from_utf8_lossy(&self.bytes);
-        let doc = Document::from(html.as_ref());
-        // The levels under `body`, one per generation, ending at the first
-        // empty one. A level at the cap's index means the tree is deeper
-        // than allowed, and `nth` stops right there rather than walking the
-        // rest of a page it is about to refuse.
-        let too_deep = successors(Some(doc.select("body").first()), |level| {
-            let children = level.children();
-            (!children.is_empty()).then_some(children)
-        })
-        .nth(NESTING_CAP as usize)
-        .is_some();
-        !too_deep
-    }
-
-    /// Returns whether no colspan/rowspan attribute claims an absurd value.
-    ///
-    /// This catches degenerate or placeholder text like `colspan="1000000000000000"`,
-    /// which attempts to allocate too much memory. We allow up to [`TABLE_SPAN_CAP`].
-    fn table_spans_ok(&self) -> bool {
-        let text = String::from_utf8_lossy(&self.bytes);
-        for attr in ["colspan", "rowspan"] {
-            let mut search = 0;
-            while let Some(pos) = text[search..].find(attr) {
-                let rest = &text[search + pos + attr.len()..];
-                let digits: String = rest
-                    .chars()
-                    .skip_while(|c| !c.is_ascii_digit())
-                    .take_while(char::is_ascii_digit)
-                    .collect();
-                if let Ok(value) = digits.parse::<usize>()
-                    && value > TABLE_SPAN_CAP
-                {
-                    return false;
-                }
-                search += pos + attr.len();
-            }
-        }
-        true
-    }
-
-    /// Guards against pathological inputs before any parsing begins.
-    ///
-    /// Both the math pre-pass and the reader are superlinear in nesting depth, so we
-    /// check to make sure that the page seems safe. Returns a model-facing hint
-    /// when the body is unsafe to parse, or `None` when it can proceed.
-    fn setup(&self) -> Option<String> {
-        if self.bytes.len() > EXTRACT_CAP {
-            return Some(raw_hint(&format!("body over {EXTRACT_CAP} bytes")));
-        }
-        if !self.nesting_ok() {
-            return Some(raw_hint(&format!("page nesting exceeds {NESTING_CAP} tags")));
-        }
-        if !self.table_spans_ok() {
-            return Some(raw_hint(&format!(
-                "table colspan/rowspan exceeds {TABLE_SPAN_CAP}"
-            )));
-        }
-        None
-    }
-
-    /// Produce the model-facing text for this body.
-    ///
-    /// PDF bytes go to poppler or tesseract; everything else gets HTML preprocessed
-    /// and then send into the reader if [`raw=true`](raw_hint), otherwise returned raw.
-    fn read(&self) -> String {
-        if self.is_pdf() {
+    /// Route PDFs to the PDF reader and other bodies to raw text or article extraction.
+    fn read(&self, raw: bool) -> String {
+        if is_pdf(&self.bytes) {
             return pdf_from_body(&self.bytes);
         }
-        if let Some(hint) = self.setup() {
-            return hint;
+        if raw {
+            return bounded(&String::from_utf8_lossy(&self.bytes), RAW_MAX_BYTES);
         }
-        let markdown = extract_markdown(&self.bytes, &self.final_url);
-        if markdown.trim().is_empty() {
-            raw_hint("no content extracted; the page may need JavaScript or have no article body")
-        } else {
-            body_text(markdown.as_bytes())
-        }
+        extract_markdown(&self.bytes, &self.final_url)
     }
 }
 
-/// Extract one downloaded PDF as text via the poppler/tesseract.
-///
-/// The body is written to a private temp file (0600) that poppler reads; pages with
-/// little text are OCR'd by tesseract at 200 dpi, bounded by [`PDF_TIMEOUT`] per stage.
-fn pdf_from_body(body: &[u8]) -> String {
-    let pdf = temp_path("fetch", "pdf");
-    let text = create_private(&pdf)
-        .and_then(|mut file| file.write_all(body))
-        .map_or_else(|error| format!("error: {error}"), |()| pdf_text(&pdf));
-    let _ = std::fs::remove_file(&pdf);
-    text
-}
-
-/// Extract one downloaded page as markdown.
-///
-/// NOTE: short (~100 char) entries are doubled - this is a bug in (rs)-trafilatura, but
-/// is mostly harmless
-fn extract_markdown(body: &[u8], url: &str) -> String {
+/// Guard the decoded HTML before extracting a bounded article body.
+fn extract_markdown(body: &[u8], url: &Url) -> String {
+    if body.len() > EXTRACT_CAP {
+        return raw_hint(&format!("body over {EXTRACT_CAP} bytes"));
+    }
+    let html = std::str::from_utf8(body).map_or_else(
+        |_| std::borrow::Cow::Owned(rs_trafilatura::encoding::transcode_to_utf8(body)),
+        std::borrow::Cow::Borrowed,
+    );
+    let doc = Document::from(html.as_ref());
+    // The reader's DOM traversal and table expansion need bounded input.
+    let too_deep = successors(Some(doc.select("body").first()), |level| {
+        let children = level.children();
+        (!children.is_empty()).then_some(children)
+    })
+    .nth(NESTING_CAP)
+    .is_some();
+    if too_deep {
+        return raw_hint(&format!("page nesting exceeds {NESTING_CAP} tags"));
+    }
+    // Large spans can make the reader allocate excessive memory during table expansion.
+    if doc.select("[colspan], [rowspan]").iter().any(|cell| {
+        ["colspan", "rowspan"].into_iter().any(|attr| {
+            cell.attr(attr)
+                .and_then(|value| value.trim().parse::<usize>().ok())
+                .is_some_and(|value| value > TABLE_SPAN_CAP)
+        })
+    }) {
+        return raw_hint(&format!("table colspan/rowspan exceeds {TABLE_SPAN_CAP}"));
+    }
     let options = rs_trafilatura::Options {
         output_markdown: true,
         include_links: true,
         url: Some(url.to_string()),
         ..rs_trafilatura::Options::default()
     };
-    // Always run the math_to_text preprocessor on utf8 pages.
-    match std::str::from_utf8(body) {
-        Ok(html) => {
-            let preprocessed = math_to_text(html);
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                rs_trafilatura::extract_with_options(&preprocessed, &options)
-            }))
-            .unwrap_or(Err(rs_trafilatura::Error::NoContent))
-            .map_or_else(
-                |_| String::new(),
-                |result| extraction_text(result.content_markdown, result.content_text),
-            )
+    let prepared = math_to_text(&doc);
+    let extracted =
+        std::panic::catch_unwind(|| rs_trafilatura::extract_with_options(&prepared, &options));
+    if let Ok(Ok(result)) = extracted {
+        let text = extraction_text(result.content_markdown, result.content_text);
+        if !text.trim().is_empty() {
+            return bounded(&text, RAW_MAX_BYTES);
         }
-        // Non-utf8 data cannot be handled by extract_with_options so we don't try
-        // to preprocess it
-        Err(_) => std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            rs_trafilatura::extract_bytes_with_options(body, &options)
-        }))
-        .unwrap_or(Err(rs_trafilatura::Error::NoContent))
-        .map_or_else(
-            |_| String::new(),
-            |result| extraction_text(result.content_markdown, result.content_text),
-        ),
     }
+    raw_hint("no content extracted; the page may need JavaScript or have no article body")
+}
+
+/// Stage the downloaded bytes privately for Poppler.
+fn pdf_from_body(body: &[u8]) -> String {
+    let extract = || -> std::io::Result<String> {
+        let mut pdf = tempfile::Builder::new().suffix(".pdf").tempfile()?;
+        pdf.write_all(body)?;
+        Ok(pdf_text(pdf.path()))
+    };
+    extract().unwrap_or_else(|error| format!("error: {error}"))
 }
 
 /// The model-facing text of one extraction result.
@@ -485,74 +320,73 @@ fn extraction_text(markdown: Option<String>, text: String) -> String {
     markdown.filter(|md| !md.trim().is_empty()).unwrap_or(text)
 }
 
-/// Formats the model-facing suggestion to bypass extraction and fetch raw bytes.
-///
-/// Every guard and extraction failure funnels through this single message
-/// shape, so the model always sees the same remedy regardless of which
-/// stage refused the page.
+/// Explain why extraction stopped and show how to request the raw response.
 fn raw_hint(reason: &str) -> String {
     format!("fetch: {reason}; use `raw=true` for the unprocessed response")
 }
 
-/// A fetched non-PDF body as inline text, capped at [`RAW_MAX_BYTES`].
-fn body_text(body: &[u8]) -> String {
-    bounded(&String::from_utf8_lossy(body), RAW_MAX_BYTES)
+/// Create an owner-only scratch directory that cleans up on drop.
+fn web_scratch() -> std::io::Result<tempfile::TempDir> {
+    tempfile::Builder::new()
+        .permissions(Permissions::from_mode(0o700))
+        .tempdir()
 }
 
-/// The page count `pdfinfo` reports, when pdfinfo and the file cooperate.
+/// Run a web helper under the shared process watchdog.
+fn run_cli(command: &mut Command, timeout: Duration) -> std::io::Result<super::WatchedRun> {
+    run_watched(command, Some(timeout), &CancelToken::new())
+}
+
+/// Run one PDF processing stage with the per-command timeout.
+fn pdf_cli(command: &mut Command) -> Option<std::process::Output> {
+    run_cli(command, PDF_TIMEOUT).ok().map(|run| run.output)
+}
+
+/// Read the total page count from pdfinfo when available.
 fn page_count(pdf: &Path) -> Option<usize> {
-    let mut info = web_command(&find_on_path("pdfinfo")?);
-    info.arg(pdf);
-    let run = run_watched(&mut info, Some(PDF_TIMEOUT), &CancelToken::new()).ok()?;
-    String::from_utf8_lossy(&run.output.stdout)
+    let output = pdf_cli(web_command(&find_on_path("pdfinfo")?).arg(pdf))?;
+    String::from_utf8_lossy(&output.stdout)
         .lines()
         .find_map(|line| line.strip_prefix("Pages:")?.trim().parse().ok())
 }
 
-/// Render one page of `pdf` to a PNG at 200 dpi and OCR it, trimmed.
-///
-/// `None` when either processing stage fails.
+/// Render a single PDF page to a scratch PNG and read it with Tesseract.
 fn ocr_page(pdf: &Path, page: usize, pdftoppm: &Path, tesseract: &Path) -> Option<String> {
-    let png = temp_path("fetch", "png");
-    let mut render = web_command(pdftoppm);
-    render.args(format!("-singlefile -f {page} -l {page} -r 200 -png").split(' '));
-    render.arg(pdf).arg(png.with_extension(""));
-    let rendered = run_watched(&mut render, Some(PDF_TIMEOUT), &CancelToken::new())
-        .is_ok_and(|run| run.output.status.success())
-        && std::fs::metadata(&png).is_ok();
-    let mut ocr = web_command(tesseract);
-    ocr.arg(&png).arg("stdout");
-    let text = if rendered {
-        run_watched(&mut ocr, Some(PDF_TIMEOUT), &CancelToken::new())
-            .ok()
-            .and_then(|WatchedRun { output, .. }| {
-                output
-                    .status
-                    .success()
-                    .then(|| String::from_utf8_lossy(&output.stdout).trim().to_string())
-            })
-    } else {
-        None
-    };
-    // The image is ours on every path, unlike the body file `download` hands back.
-    let _ = std::fs::remove_file(&png);
-    text
+    let scratch = web_scratch().ok()?;
+    let prefix = scratch.path().join("page");
+    let page = page.to_string();
+    let render = pdf_cli(
+        web_command(pdftoppm)
+            .args(["-singlefile", "-f", &page, "-l", &page, "-r", "200", "-png"])
+            .arg(pdf)
+            .arg(&prefix),
+    )?;
+    if !render.status.success() {
+        return None;
+    }
+    let ocr = pdf_cli(
+        web_command(tesseract)
+            .arg(prefix.with_extension("png"))
+            .arg("stdout"),
+    )?;
+    ocr.status
+        .success()
+        .then(|| String::from_utf8_lossy(&ocr.stdout).trim().to_string())
 }
 
-/// Extract one PDF for the model: poppler's embedded text layer, tesseract
-/// for the pages it left thin, page-marked and bounded, status in a header.
+/// Extract and label PDF pages, using OCR for pages with little embedded text.
 fn pdf_text(path: &Path) -> String {
     let Some(pdftotext) = find_on_path("pdftotext") else {
         return "fetch: PDF detected but pdftotext is not on PATH; install poppler \
                 (brew install poppler)"
             .to_string();
     };
-    let mut extract = web_command(&pdftotext);
-    extract.args(format!("-enc UTF-8 -l {PDF_MAX_PAGES}").split(' '));
-    extract.arg(path).arg("-");
-    let Ok(WatchedRun { output, .. }) =
-        run_watched(&mut extract, Some(PDF_TIMEOUT), &CancelToken::new())
-    else {
+    let Some(output) = pdf_cli(
+        web_command(&pdftotext)
+            .args(["-enc", "UTF-8", "-l", &PDF_MAX_PAGES.to_string()])
+            .arg(path)
+            .arg("-"),
+    ) else {
         return "fetch: pdftotext could not be run".to_string();
     };
     if !output.status.success() {
@@ -572,7 +406,7 @@ fn pdf_text(path: &Path) -> String {
     pages.render()
 }
 
-/// One extracted PDF: the borrowed page texts, and the accounting of how they were read
+/// Text and OCR outcomes for the processed pages of a PDF.
 struct Pages<'a> {
     /// The page texts in order, empty where nothing was extracted.
     text: &'a mut [String],
@@ -686,60 +520,32 @@ impl<'a> Pages<'a> {
     }
 }
 
-/// Get the content for a single fetch, handling special case filetypes.
-fn fetch_body(raw: bool, url: &Url, client: &Client) -> Result<String, String> {
-    if !raw && !url_hints_pdf(url) {
-        return DownloadedBody::try_download(client, url).map(|body| body.read());
-    }
-    let body = DownloadedBody::try_download(client, url)?;
-    if raw && !body.is_pdf() {
-        // Raw non-PDF bodies are content, unprocessed.
-        Ok(body.raw_text())
-    } else {
-        // PDF bytes (raw or not) go to poppler+OCR; hinted non-PDFs go to the reader.
-        Ok(body.read())
+/// Return the fetched content or a readable transport or policy error.
+pub(super) fn run_fetch(fetch: &Fetch) -> ToolOutput {
+    match fetch_url(fetch) {
+        Ok(text) => ToolOutput::new(text, Some(0)),
+        Err(text) => ToolOutput::new(text, None),
     }
 }
 
-/// Run one fetch tool call, reporting its steps to `on_progress`.
-///
-/// Like `search` this runs outside the sandbox. Every path is content for the model:
-/// text on success, or a refusal or error that explains it.
-pub(super) fn run_fetch<F: Fn(Progress)>(call: &FunctionToolCall, on_progress: &F) -> String {
-    let fetch = match parse_fetch(&call.arguments) {
-        Ok(fetch) => fetch,
-        Err(error) => return misuse(call, on_progress, &error),
-    };
-    traced(call, on_progress, || {
-        let fetched = || -> Result<String, String> {
-            // Parsed once, by the client's own parser, then admitted. Either
-            // refusal is content visible to the model, not an error.
-            let url = Url::parse(fetch.url.trim())
-                .with_context(|| format!("fetch: cannot parse url {:?}", fetch.url))
-                .and_then(|url| {
-                    check_destination(&url)?;
-                    Ok(url)
-                })
-                .map_err(|refusal| refusal.to_string())?;
-            let client = FETCH_CLIENT.clone()?;
-            // A github.com page whose text view exists is fetched through it,
-            // raw (the view is plain text or JSON, never HTML to extract);
-            // a view that is refused, or that fails, falls back to the page itse;f
-            // `raw=true` skips the detour.
-            if !fetch.raw
-                && let Some(view) = github_text_view(&url)
-                && check_destination(&view).is_ok()
-                && let Ok(text) = fetch_body(true, &view, &client)
-            {
-                return Ok(text);
-            }
-            fetch_body(fetch.raw, &url, &client)
-        };
-        match fetched() {
-            Ok(text) => (text.clone(), text, Some(0)),
-            Err(text) => (text.clone(), text, None),
-        }
-    })
+/// Admit the URL and prefer a plain-text GitHub view when available.
+fn fetch_url(fetch: &Fetch) -> Result<String, String> {
+    let url = Url::parse(fetch.url.trim())
+        .with_context(|| format!("fetch: cannot parse url {:?}", fetch.url))
+        .and_then(|url| {
+            check_destination(&url)?;
+            Ok(url)
+        })
+        .map_err(|refusal| refusal.to_string())?;
+    let client = FETCH_CLIENT.as_ref().map_err(String::clone)?;
+    if !fetch.raw
+        && let Some(view) = github_text_view(&url)
+        && check_destination(&view).is_ok()
+        && let Ok(body) = DownloadedBody::try_download(client, &view)
+    {
+        return Ok(body.read(true));
+    }
+    DownloadedBody::try_download(client, &url).map(|body| body.read(fetch.raw))
 }
 
 #[cfg(test)]
@@ -747,30 +553,22 @@ mod tests {
     #![allow(clippy::unwrap_used, reason = "test assertions")]
 
     use super::*;
-    use crate::Agent;
     use crate::backends::openai_responses::WireTool;
-    use crate::sandbox::Policy;
     use crate::sandbox::live::{skip_unless_live, skip_unless_networked};
-    use crate::tools::{Tooling, execute};
+    use crate::tools::tests::{TestSetup, call, execute_recorded};
     use macro_rules_attribute::apply;
 
-    /// A tool call for `name` with raw JSON `arguments`.
-    fn call(name: &str, arguments: &str) -> FunctionToolCall {
-        FunctionToolCall {
-            namespace: None,
-            name: name.to_string(),
-            arguments: arguments.to_string(),
-            call_id: "call_0".to_string(),
-            id: Some("item_0".to_string()),
-            status: None,
-            caller: None,
-            r#async: None,
-        }
+    fn recorded(name: &str, arguments: &str) -> String {
+        let rig = TestSetup::new(std::env::temp_dir());
+        let (text, display, exit) = execute_recorded(&call(name, arguments.into()), &rig.tools());
+        assert_eq!(exit, Some(0), "{text}");
+        assert_eq!(display, bounded(&text, super::super::CONTENT_CAP));
+        text
     }
 
     #[test]
     fn fetch_definition_requires_url() {
-        let tool = serde_json::to_value(WireTool::Function(fetch_definition())).unwrap();
+        let tool = serde_json::to_value(WireTool::Function(fetch())).unwrap();
 
         assert_eq!(tool["type"], "function");
         assert_eq!(tool["name"], "fetch");
@@ -800,27 +598,7 @@ mod tests {
 
     #[test]
     fn http_client_builds() {
-        assert!(FETCH_CLIENT.is_ok());
-    }
-
-    /// An error whose cause is another error, for the chain flattening.
-    #[derive(Debug)]
-    struct Wrapped(&'static str, std::io::Error);
-    impl std::fmt::Display for Wrapped {
-        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            write!(f, "wrapped: {}", self.0)
-        }
-    }
-    impl std::error::Error for Wrapped {
-        fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-            Some(&self.1)
-        }
-    }
-
-    #[test]
-    fn error_chain_joins_causes_with_colons() {
-        let wrapped = Wrapped("hop", std::io::Error::other("refusing redirect"));
-        assert_eq!(error_chain(&wrapped), "wrapped: hop: refusing redirect");
+        assert!(FETCH_CLIENT.is_ok(), "{:?}", FETCH_CLIENT.as_ref().err());
     }
 
     /// Serve `response` once on an ephemeral loopback port and get its address.
@@ -877,94 +655,42 @@ mod tests {
     }
 
     #[test]
-    fn url_hints_pdf_matches_pdf_leaves_and_segments() {
-        for url in [
-            "https://dl.dell.com/manuals/x/powerconnect-5548_setup%20guide2_en-us.pdf",
-            "https://arxiv.org/pdf/2401.14196",
-            "https://arxiv.org/pdf/2401.14196v2.pdf",
-            "https://openreview.net/pdf?id=V6E3Yd6iic",
-            "https://example.com/paper.PDF",
-            "https://example.com/download.pdf?version=2",
+    fn github_text_views_rewrite_only_supported_github_urls() {
+        for (input, output) in [
+            (
+                "https://github.com/o/r/blob/main/a%20b/c.toml?plain=1",
+                "https://raw.githubusercontent.com/o/r/main/a%20b/c.toml",
+            ),
+            (
+                "https://github.com/o/r/pull/67",
+                "https://api.github.com/repos/o/r/pulls/67",
+            ),
+            (
+                "https://github.com/o/r/issues/68#issuecomment-1",
+                "https://api.github.com/repos/o/r/issues/68",
+            ),
         ] {
-            assert!(url_hints_pdf(&Url::parse(url).unwrap()), "expected a hint: {url}");
+            let view = github_text_view(&Url::parse(input).unwrap()).unwrap();
+            assert_eq!(view.as_str(), output);
+            check_destination(&view).unwrap();
         }
-
-        for url in [
-            "https://example.com/",
-            "https://example.com/pdf-tutorial",
-            "https://example.com/lib/pdfjs/reader",
-            "https://arxiv.org/abs/2401.14196",
-        ] {
-            assert!(
-                !url_hints_pdf(&Url::parse(url).unwrap()),
-                "expected no hint: {url}"
-            );
-        }
-    }
-
-    /// The view as the request would send it, for a github.com `url`.
-    fn view(url: &str) -> Option<String> {
-        github_text_view(&Url::parse(url).unwrap()).map(|view| view.to_string())
-    }
-
-    #[test]
-    fn github_text_view_maps_blobs_pulls_and_issues() {
-        assert_eq!(
-            view("https://github.com/glotzerlab/hoomd-workflow/blob/trunk/workflow.toml")
-                .as_deref(),
-            Some("https://raw.githubusercontent.com/glotzerlab/hoomd-workflow/trunk/workflow.toml")
-        );
-        // Deep and percent-encoded paths survive the rebuild, query drops.
-        assert_eq!(
-            view("https://github.com/o/r/blob/main/a%20b/c.toml?plain=1").as_deref(),
-            Some("https://raw.githubusercontent.com/o/r/main/a%20b/c.toml")
-        );
-        assert_eq!(
-            view("https://github.com/janbridley/tart/pull/67").as_deref(),
-            Some("https://api.github.com/repos/janbridley/tart/pulls/67")
-        );
-        assert_eq!(
-            view("https://github.com/janbridley/tart/issues/68#issuecomment-1").as_deref(),
-            Some("https://api.github.com/repos/janbridley/tart/issues/68")
-        );
-    }
-
-    #[test]
-    fn github_text_view_leaves_everything_else_alone() {
-        for url in [
-            "https://github.com/janbridley/tart",
-            "https://github.com/janbridley/tart/tree/main/src",
-            "https://github.com/janbridley/tart/pull/67/files",
-            "https://github.com/janbridley/tart/pull/67.diff",
-            "https://github.com/janbridley/tart/pulls",
-            "https://github.com/janbridley/tart/pull/not-a-number",
-            "https://github.com/janbridley/tart/blob/trunk",
+        for input in [
+            "https://github.com/o/r",
+            "https://github.com/o/r/tree/main/src",
+            "https://github.com/o/r/pull/67/files",
+            "https://github.com/o/r/pull/67.diff",
+            "https://github.com/o/r/pulls",
+            "https://github.com/o/r/pull/not-a-number",
+            "https://github.com/o/r/blob/trunk",
             "https://raw.githubusercontent.com/o/r/main/f",
             "https://api.github.com/repos/o/r",
             "https://gitlab.com/o/r/blob/main/f",
-            "https://github.com/janbridley/tart/wiki",
-            // The rewrite is for the real github.com only, over https; a
-            // look-alike host or a downgraded scheme is nobody's text view.
+            "https://github.com/o/r/wiki",
             "http://github.com/o/r/blob/main/f",
             "https://github.com.evil.example/o/r/blob/main/f",
             "https://github.com./o/r/blob/main/f",
         ] {
-            assert!(view(url).is_none(), "expected no view: {url}");
-        }
-    }
-
-    /// Every view the rewrite produces is itself an admitted destination, so
-    /// the detour never needs a second policy.
-    #[test]
-    fn github_text_views_pass_the_destination_check() {
-        for url in [
-            "https://github.com/o/r/blob/main/f",
-            "https://github.com/o/r/pull/1",
-            "https://github.com/o/r/issues/1",
-        ] {
-            let view = github_text_view(&Url::parse(url).unwrap()).unwrap();
-            let refusal = check_destination(&view).err();
-            assert!(refusal.is_none(), "{view}: {refusal:?}");
+            assert!(github_text_view(&Url::parse(input).unwrap()).is_none(), "{input}");
         }
     }
 
@@ -1097,178 +823,74 @@ mod tests {
     }
 
     #[test]
-    fn extract_body_caps_extraction_input() {
-        let big = vec![b'<'; 11 * 1024 * 1024];
-        let body = DownloadedBody {
-            bytes: big,
-            final_url: "https://example.com".to_string(),
-        };
-        let out = body.read();
-        assert!(
-            out.contains(&format!("body over {EXTRACT_CAP} bytes")),
-            "over-cap body must say the cap: {out}"
-        );
-        assert!(out.contains("raw=true"), "over-cap body must hint: {out}");
-    }
-
-    #[test]
-    fn an_empty_markdown_some_falls_back_to_the_extracted_text() {
-        // Real markdown wins over the text, as before.
-        let kept = extraction_text(Some("# Title".to_string()), "plain".to_string());
-        assert_eq!(kept, "# Title");
-
-        // An empty or whitespace-only `Some` beside text: the text wins,
-        // not the emptiness.
-        let empty = extraction_text(Some(String::new()), "plain".to_string());
-        assert_eq!(empty, "plain");
-        let blank = extraction_text(Some("  \n".to_string()), "plain".to_string());
-        assert_eq!(blank, "plain");
-
-        // No markdown at all stays the text; an empty extraction stays empty.
-        let none = extraction_text(None, "plain".to_string());
-        assert_eq!(none, "plain");
-        let barren = extraction_text(None, String::new());
-        assert_eq!(barren, "");
-    }
-
-    #[test]
-    fn the_nesting_guard_covers_non_utf8_bodies() {
-        // One invalid byte kept the old strict-decode guard from ever
-        // running; the lossy decode must refuse the page regardless.
-        let mut deep =
-            format!("<body>{}</body>", "<div>".repeat(NESTING_CAP as usize + 1)).into_bytes();
+    fn html_extraction_checks_size_depth_and_table_spans() {
+        let url = Url::parse("https://example.com").unwrap();
+        let big = vec![b'<'; EXTRACT_CAP + 1];
+        let mut deep = format!("<body>{}</body>", "<div>".repeat(NESTING_CAP + 1)).into_bytes();
         deep.push(0xff);
-        let body = DownloadedBody {
-            bytes: deep,
-            final_url: "https://example.com".to_string(),
-        };
-        let out = body.read();
-        assert!(
-            out.contains(&format!("page nesting exceeds {NESTING_CAP} tags")),
-            "deep non-UTF-8 body must be refused: {out}"
-        );
-        assert!(out.contains("raw=true"), "{out}");
-
-        // A shallow non-UTF-8 body still goes to the reader, not the guard.
-        let shallow = DownloadedBody {
-            bytes: b"<body>caf\xe9</body>".to_vec(),
-            final_url: "https://example.com".to_string(),
-        };
-        let out = shallow.read();
-        assert!(
-            !out.contains("page nesting"),
-            "shallow body must not refuse: {out}"
-        );
+        for (html, reason) in [
+            (big.as_slice(), format!("body over {EXTRACT_CAP} bytes")),
+            (
+                deep.as_slice(),
+                format!("page nesting exceeds {NESTING_CAP} tags"),
+            ),
+            (
+                b"<table><tr><td COLSPAN=&#49;001>Wide</td></tr></table>",
+                format!("table colspan/rowspan exceeds {TABLE_SPAN_CAP}"),
+            ),
+        ] {
+            assert_eq!(extract_markdown(html, &url), raw_hint(&reason));
+        }
+        assert!(!extract_markdown(b"<body>caf\xe9</body>", &url).contains("page nesting"));
     }
 
-    /// Live: reaches the network and the system keychain, so it only passes
-    /// outside a nested sandbox.
+    #[test]
+    fn blank_markdown_falls_back_to_text() {
+        for (markdown, plain, expected) in [
+            (Some("# Title"), "plain", "# Title"),
+            (Some(""), "plain", "plain"),
+            (Some("  \n"), "plain", "plain"),
+            (None, "plain", "plain"),
+            (None, "", ""),
+        ] {
+            assert_eq!(
+                extraction_text(markdown.map(str::to_owned), plain.to_owned()),
+                expected
+            );
+        }
+    }
+
     #[apply(skip_unless_networked!)]
     #[test]
     fn run_search_returns_rendered_results() {
-        let Some(_) = tool_binary("TART_SEARCH_BIN", "ddgs") else {
+        if search().is_none() {
             return;
-        };
-        let policy = Policy::new(std::env::temp_dir()).unwrap();
-        let token = CancelToken::new();
-        let agent = Agent::new("http://localhost:9", "key", "model", policy.clone());
-        let tools = Tooling {
-            policy: &policy,
-            cancel: &token,
-            agents: None,
-            template: &agent,
-        };
-        let events = std::cell::RefCell::new(Vec::new());
-        let request = call(
+        }
+        let output = recorded(
             "search",
             r#"{"query":"rust programming language","max_results":3}"#,
         );
-
-        let output = execute(&request, &tools, &|progress| {
-            events.borrow_mut().push(progress);
-        });
-
         assert!(
             output.contains("results for \"rust programming language\""),
             "{output}"
         );
         assert!(output.contains("1. "), "{output}");
-        assert!(matches!(
-            events.borrow().as_slice(),
-            [
-                Progress::ToolStart { name, arguments, .. },
-                Progress::ToolOutput { exit: Some(0), .. }
-            ] if name == "search"
-                && arguments
-                    == r#"{"query":"rust programming language","max_results":3}"#
-        ));
-    }
-
-    /// Live: reaches the network, so it needs connectivity. Raw mode, so it
-    /// stands on example.com alone.
-    #[apply(skip_unless_networked!)]
-    #[test]
-    fn run_fetch_returns_the_page() {
-        let policy = Policy::new(std::env::temp_dir()).unwrap();
-        let token = CancelToken::new();
-        let agent = Agent::new("http://localhost:9", "key", "model", policy.clone());
-        let tools = Tooling {
-            policy: &policy,
-            cancel: &token,
-            agents: None,
-            template: &agent,
-        };
-        let events = std::cell::RefCell::new(Vec::new());
-        let request = call("fetch", r#"{"url":"https://example.com","raw":true}"#);
-
-        let output = execute(&request, &tools, &|progress| {
-            events.borrow_mut().push(progress);
-        });
-
-        assert!(output.contains("Example Domain"), "{output}");
-        assert!(matches!(
-            events.borrow().as_slice(),
-            [
-                Progress::ToolStart { name, arguments, .. },
-                Progress::ToolOutput { exit: Some(0), .. }
-            ] if name == "fetch" && arguments == r#"{"url":"https://example.com","raw":true}"#
-        ));
     }
 
     #[apply(skip_unless_networked!)]
     #[test]
-    fn run_fetch_extracts_a_page_to_markdown() {
-        let policy = Policy::new(std::env::temp_dir()).unwrap();
-        let token = CancelToken::new();
-        let agent = Agent::new("http://localhost:9", "key", "model", policy.clone());
-        let tools = Tooling {
-            policy: &policy,
-            cancel: &token,
-            agents: None,
-            template: &agent,
-        };
-        let events = std::cell::RefCell::new(Vec::new());
-        let request = call("fetch", r#"{"url":"https://example.com"}"#);
-
-        let output = execute(&request, &tools, &|progress| {
-            events.borrow_mut().push(progress);
-        });
-
-        // Extraction, not passthrough
-        assert!(!output.trim().is_empty(), "must extract text: {output}");
-        assert!(!output.contains("<html"), "{output}");
-        assert!(!output.contains("<body"), "{output}");
+    fn run_fetch_returns_raw_and_extracted_pages() {
+        let raw = recorded("fetch", r#"{"url":"https://example.com","raw":true}"#);
+        assert!(raw.contains("Example Domain"), "{raw}");
+        let extracted = recorded("fetch", r#"{"url":"https://example.com"}"#);
         assert!(
-            output.contains("domain") && output.len() > 50,
-            "must be the example.com body text: {output}"
+            !extracted.contains("<html") && !extracted.contains("<body"),
+            "{extracted}"
         );
-        assert!(matches!(
-            events.borrow().as_slice(),
-            [
-                Progress::ToolStart { name, arguments, .. },
-                Progress::ToolOutput { exit: Some(0), .. }
-            ] if name == "fetch" && arguments == r#"{"url":"https://example.com"}"#
-        ));
+        assert!(
+            extracted.contains("domain") && extracted.len() > 50,
+            "{extracted}"
+        );
     }
 
     #[apply(skip_unless_networked!)]
@@ -1277,34 +899,14 @@ mod tests {
         if find_on_path("pdftotext").is_none() {
             return;
         }
-        let policy = Policy::new(std::env::temp_dir()).unwrap();
-        let token = CancelToken::new();
-        let agent = Agent::new("http://localhost:9", "key", "model", policy.clone());
-        let tools = Tooling {
-            policy: &policy,
-            cancel: &token,
-            agents: None,
-            template: &agent,
-        };
-        let events = std::cell::RefCell::new(Vec::new());
-        let request = call(
+        let output = recorded(
             "fetch",
             r#"{"url":"https://dl.dell.com/manuals/all-products/esuprt_ser_stor_net/esuprt_powerconnect/powerconnect-5548_setup%20guide2_en-us.pdf"}"#,
         );
-
-        let output = execute(&request, &tools, &|progress| {
-            events.borrow_mut().push(progress);
-        });
-
         assert!(output.starts_with("[pdf: 14 pages, embedded text]"), "{output}");
-        assert!(output.contains("--- page 2 ---"), "{output}");
-        assert!(output.contains("CAUTION"), "{output}");
-        assert!(matches!(
-            events.borrow().as_slice(),
-            [
-                Progress::ToolStart { name, .. },
-                Progress::ToolOutput { exit: Some(0), .. }
-            ] if name == "fetch"
-        ));
+        assert!(
+            output.contains("--- page 2 ---") && output.contains("CAUTION"),
+            "{output}"
+        );
     }
 }

@@ -3,6 +3,7 @@
 use std::collections::HashSet;
 use std::fs;
 use std::io::{BufRead as _, Write as _};
+use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
@@ -88,6 +89,7 @@ impl Session {
     /// left something out.
     #[inline]
     pub fn open(root: &Path, project: &Path, path: &Path) -> anyhow::Result<(Transcript, Self)> {
+        let _lock = lock_directory(parent_directory(path))?;
         let (mut lines, damaged) = read(path)?;
         if lines.is_empty() {
             anyhow::bail!("session file {} has no items", path.display());
@@ -139,18 +141,35 @@ impl Session {
         if self.path.is_none() && !lines.iter().any(|line| is_message(&line.item, Role::User)) {
             return Ok(());
         }
-        let path = if let Some(path) = &self.path {
-            path.clone()
-        } else {
-            let dir = self.dir();
-            fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
-            let path = unused(&dir, &stamp_at(OffsetDateTime::now_utc()));
-            self.path = Some(path.clone());
+        let dir = self
+            .path
+            .as_deref()
+            .map_or_else(|| self.dir(), |path| parent_directory(path).to_path_buf());
+        fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
+        let _lock = lock_directory(&dir)?;
+        let mut path = self.path.clone();
+        if let Some(existing) = &path {
+            match read(existing) {
+                Ok((saved, false)) if lines.starts_with(&saved) => {}
+                Ok(_) => path = None,
+                Err(error)
+                    if error
+                        .downcast_ref::<std::io::Error>()
+                        .is_some_and(|error| error.kind() == std::io::ErrorKind::NotFound) =>
+                {
+                    path = None;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        let path = path.unwrap_or_else(|| unused(&dir, &stamp_at(OffsetDateTime::now_utc())));
+        write(&path, &lines)?;
+        if self.path.as_ref() != Some(&path) {
+            self.path = Some(path);
             #[cfg(not(test))]
             usage::set_session(self.stem());
-            path
-        };
-        write(&path, &lines)
+        }
+        Ok(())
     }
 
     /// The live file's stem, the ledger's tag for this session's rounds.
@@ -256,17 +275,39 @@ fn read(path: &Path) -> anyhow::Result<(Vec<RecordLine>, bool)> {
 /// writer's own renamed into place: a reader sees the last complete write a
 /// process left behind, never a torn one.
 fn write(path: &Path, lines: &[RecordLine]) -> anyhow::Result<()> {
-    let mut bytes = Vec::new();
-    let mut member = GzEncoder::new(&mut bytes, Compression::new(6));
+    let mut sibling = tempfile::NamedTempFile::new_in(parent_directory(path))?;
+    let mut member = GzEncoder::new(sibling.as_file_mut(), Compression::new(6));
     for line in lines {
         serde_json::to_writer(&mut member, line)?;
         member.write_all(b"\n")?;
     }
     member.finish()?;
-    let sibling = path.with_extension(format!("{}.tmp", std::process::id()));
-    fs::write(&sibling, &bytes).with_context(|| format!("writing {}", sibling.display()))?;
-    fs::rename(&sibling, path).with_context(|| format!("replacing {}", path.display()))?;
+    match fs::metadata(path) {
+        Ok(metadata) => {
+            let mode = metadata.permissions().mode() & 0o600;
+            sibling
+                .as_file()
+                .set_permissions(fs::Permissions::from_mode(mode))?;
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    sibling
+        .persist(path)
+        .with_context(|| format!("replacing {}", path.display()))?;
     Ok(())
+}
+
+fn parent_directory(path: &Path) -> &Path {
+    path.parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."))
+}
+
+fn lock_directory(dir: &Path) -> anyhow::Result<fs::File> {
+    let lock = fs::File::open(dir)?;
+    lock.lock()?;
+    Ok(lock)
 }
 
 /// Drop trailing calls whose outputs never arrived, stamps with them.
@@ -481,6 +522,28 @@ mod tests {
         transcript.push_assistant("there".to_string()).unwrap();
         session.record(&transcript).unwrap();
         assert_eq!(text_of(&file).lines().count(), 5);
+    }
+
+    #[test]
+    fn stale_saves_preserve_both_transcripts_and_keep_them_private() {
+        let root = tempfile::tempdir().unwrap();
+        let project = Path::new("/tmp/proj");
+        let (first, mut writer) = recorded(root.path());
+        let path = writer.path.clone().unwrap();
+        let (second, mut stale) = Session::open(root.path(), project, &path).unwrap();
+
+        first.push_user("first window".into()).unwrap();
+        writer.record(&first).unwrap();
+        second.push_user("second window".into()).unwrap();
+        stale.record(&second).unwrap();
+
+        let fork = stale.path.as_ref().unwrap();
+        assert_ne!(&path, fork);
+        for (file, expected) in [(&path, first), (fork, second)] {
+            assert_eq!(fs::metadata(file).unwrap().permissions().mode() & 0o777, 0o600);
+            let (loaded, _) = Session::open(root.path(), project, file).unwrap();
+            assert_eq!(loaded.request_items(), expected.request_items());
+        }
     }
 
     /// Opening a clean session touches nothing: same bytes, same mtime.
