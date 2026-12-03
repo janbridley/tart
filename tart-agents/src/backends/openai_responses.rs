@@ -247,9 +247,9 @@ fn request_of(
     CreateResponse {
         model: Some(model.into()),
         stream: Some(true),
-        store: chatgpt.then_some(false),
+        store: Some(false),
         // Encrypted reasoning carries the model's thinking between rounds;
-        // asking on every request keeps replay possible on stateful endpoints too.
+        // request it explicitly for endpoints that require the include.
         include: Some(vec![IncludeEnum::ReasoningEncryptedContent]),
         reasoning: Some(Reasoning { effort, ..Reasoning::default() }),
         input: InputParam::Items(items.into_iter().map(|item| render(item, chatgpt)).collect()),
@@ -431,7 +431,7 @@ mod tests {
         let bare =
             serde_json::to_value(request_of("model", None, Vec::new(), Vec::new(), false)).unwrap();
         assert!(bare.get("tools").is_none(), "no tools, no field: {bare}");
-        assert!(bare.get("store").is_none(), "stateful by default: {bare}");
+        assert_eq!(bare["store"], false);
         let armed = serde_json::to_value(request_of(
             "model",
             effort,
