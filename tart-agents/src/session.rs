@@ -296,7 +296,7 @@ fn write(path: &Path, lines: &[RecordLine]) -> anyhow::Result<()> {
 fn parent_directory(path: &Path) -> &Path {
     path.parent()
         .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."))
+        .unwrap_or_else(|| Path::new("."))
 }
 
 fn lock_directory(dir: &Path) -> anyhow::Result<fs::File> {
