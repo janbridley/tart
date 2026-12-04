@@ -576,8 +576,7 @@ pub(crate) mod live {
         }
     }
 
-    /// Skip the decorated test when [`probe`] fails, for tests that reach
-    /// `sandbox-exec` through [`Policy::command`](super::Policy::command).
+    /// Skip the decorated test when [`probe`], e.g. due to a nested standbox.
     ///
     /// Written for `#[apply(skip_unless_live!)]` above `#[test]`: the macro
     /// consumes the function, injects the guard as its first statement, and
@@ -594,10 +593,7 @@ pub(crate) mod live {
                     let current = std::thread::current();
                     let name = current.name().unwrap_or("<unnamed>");
                     let mut stderr = std::io::stderr().lock();
-                    let _ = writeln!(
-                        stderr,
-                        "note: skipping live test {name} (reaches sandbox-exec): {why}"
-                    );
+                    let _ = writeln!(stderr, "note: skipping live test {name}: {why}");
                     return;
                 }
                 $($body)*
@@ -605,32 +601,6 @@ pub(crate) mod live {
         };
     }
     pub(crate) use skip_unless_live;
-
-    /// The [`skip_unless_live!`] guard, for the one live test whose need is the
-    /// network the sandbox denies rather than `sandbox-exec` itself.
-    macro_rules! skip_unless_networked {
-        (
-            $(#[$meta:meta])*
-            $vis:vis fn $name:ident () { $($body:tt)* }
-        ) => {
-            $(#[$meta])*
-            $vis fn $name() {
-                if let Err(why) = $crate::sandbox::live::probe() {
-                    use std::io::Write as _;
-                    let current = std::thread::current();
-                    let name = current.name().unwrap_or("<unnamed>");
-                    let mut stderr = std::io::stderr().lock();
-                    let _ = writeln!(
-                        stderr,
-                        "note: skipping live test {name} (needs network the sandbox denies): {why}"
-                    );
-                    return;
-                }
-                $($body)*
-            }
-        };
-    }
-    pub(crate) use skip_unless_networked;
 }
 
 #[cfg(test)]

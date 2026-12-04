@@ -603,8 +603,10 @@ mod tests {
         OutputItem, ResponseOutputItemDoneEvent, ResponseStreamEvent, ResponseTextDeltaEvent,
         Responses,
     };
+    use crate::sandbox::live::skip_unless_live;
     use crate::usage::TokenUsage;
     use crate::usage::tests::sample_usage;
+    use macro_rules_attribute::apply;
 
     /// `Agent::new` must install a TLS crypto provider before building its
     /// reqwest client; the `rustls-no-provider` build panics otherwise.
@@ -893,21 +895,12 @@ mod tests {
     /// a pointer to a private scratch file holding the whole output, and the
     /// turn's notes say where it landed. The bash tool's own 30 KiB spill
     /// never reaches this branch, so `read` is the tool that exercises it.
+    #[apply(skip_unless_live!)]
     #[test]
     fn an_oversized_tool_output_spills_into_history() {
         use std::os::unix::fs::PermissionsExt as _;
 
         // The round runs a real `read`, under the harness's own sandbox.
-        if let Err(why) = crate::sandbox::live::probe() {
-            use std::io::Write as _;
-            let mut stderr = std::io::stderr().lock();
-            let _ = writeln!(
-                stderr,
-                "note: skipping live test an_oversized_tool_output_spills_into_history (reaches sandbox-exec): {why}"
-            );
-            return;
-        }
-
         let transcript = primed("read it all");
 
         // A file whose numbered rendering passes the content cap.

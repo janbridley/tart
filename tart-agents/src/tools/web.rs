@@ -554,7 +554,7 @@ mod tests {
 
     use super::*;
     use crate::backends::openai_responses::WireTool;
-    use crate::sandbox::live::{skip_unless_live, skip_unless_networked};
+    use crate::sandbox::live::skip_unless_live;
     use crate::tools::tests::{TestSetup, call, execute_recorded};
     use macro_rules_attribute::apply;
 
@@ -860,7 +860,7 @@ mod tests {
         }
     }
 
-    #[apply(skip_unless_networked!)]
+    #[apply(skip_unless_live!)]
     #[test]
     fn run_search_returns_rendered_results() {
         if search().is_none() {
@@ -877,7 +877,7 @@ mod tests {
         assert!(output.contains("1. "), "{output}");
     }
 
-    #[apply(skip_unless_networked!)]
+    #[apply(skip_unless_live!)]
     #[test]
     fn run_fetch_returns_raw_and_extracted_pages() {
         let raw = recorded("fetch", r#"{"url":"https://example.com","raw":true}"#);
@@ -893,7 +893,7 @@ mod tests {
         );
     }
 
-    #[apply(skip_unless_networked!)]
+    #[apply(skip_unless_live!)]
     #[test]
     fn run_fetch_extracts_a_pdf_url_natively() {
         if find_on_path("pdftotext").is_none() {
