@@ -5,7 +5,7 @@ use std::path::Path;
 
 use anyhow::Context as _;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use image::ImageFormat;
+use image::ImageFormat::{Gif, Jpeg, Png, WebP};
 use url::Url;
 
 /// An image encoded for submission with a user message.
@@ -48,10 +48,7 @@ impl ImageAttachment {
     fn media_type(bytes: &[u8]) -> anyhow::Result<&'static str> {
         anyhow::ensure!(bytes.len() <= Self::MAX_BYTES, "image exceeds 10 MiB");
         match image::guess_format(bytes) {
-            Ok(ImageFormat::Png) => Ok("image/png"),
-            Ok(ImageFormat::Jpeg) => Ok("image/jpeg"),
-            Ok(ImageFormat::WebP) => Ok("image/webp"),
-            Ok(ImageFormat::Gif) => Ok("image/gif"),
+            Ok(format @ (Png | Jpeg | WebP | Gif)) => Ok(format.to_mime_type()),
             _ => anyhow::bail!("expected a PNG, JPEG, WebP, or GIF image"),
         }
     }
@@ -102,13 +99,16 @@ impl fmt::Debug for ImageAttachment {
 }
 
 #[cfg(test)]
+pub(crate) const TEST_PNG: &str =
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRosAAAAASUVORK5CYII=";
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn data_url_requires_matching_image_bytes() {
-        let payload = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRosAAAAASUVORK5CYII=";
-        let value = format!("data:image/png;base64,{payload}");
+        let value = format!("data:image/png;base64,{TEST_PNG}");
         let image = ImageAttachment::from_data_url(&value).expect("valid image data URL");
         assert_eq!(image.into_url().as_str(), value);
 
@@ -117,9 +117,9 @@ mod tests {
             "data:image/png;base64,".to_string(),
             "data:image/png;base64,%%%%".to_string(),
             "data:image/png;base64,dGV4dA==".to_string(),
-            format!("data:image/jpeg;base64,{payload}"),
-            format!("data:image/png;base64,{payload}#fragment"),
-            format!("data:image/png;base64,{payload}\n"),
+            format!("data:image/jpeg;base64,{TEST_PNG}"),
+            format!("data:image/png;base64,{TEST_PNG}#fragment"),
+            format!("data:image/png;base64,{TEST_PNG}\n"),
         ] {
             assert!(ImageAttachment::from_data_url(&invalid).is_err(), "{invalid}");
         }

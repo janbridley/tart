@@ -240,7 +240,7 @@ pub fn list(root: &Path, project: &Path) -> anyhow::Result<Vec<(PathBuf, String)
 fn opening(path: &Path) -> String {
     read(path)
         .ok()
-        .and_then(|(lines, _)| Transcript::from_lines(lines).opening_user_line())
+        .and_then(|(lines, _)| Transcript::from_lines(lines).opening_user_line(0))
         .unwrap_or_default()
 }
 
@@ -426,12 +426,12 @@ mod tests {
 
     #[test]
     fn image_only_session_round_trips_structured_input() {
-        use base64::{Engine as _, engine::general_purpose::STANDARD};
+        use crate::image::TEST_PNG;
 
         let root = tempfile::tempdir().unwrap();
         let project = Path::new("/tmp/image-project");
-        let png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRosAAAAASUVORK5CYII=";
-        let image = crate::ImageAttachment::from_bytes(&STANDARD.decode(png).unwrap()).unwrap();
+        let url = format!("data:image/png;base64,{TEST_PNG}");
+        let image = crate::ImageAttachment::from_data_url(&url).unwrap();
         let transcript = Transcript::new().unwrap();
         transcript
             .push_user_with_images(String::new(), vec![image.clone()])
@@ -455,10 +455,7 @@ mod tests {
         assert_eq!(items[1]["type"], "message");
         assert_eq!(items[1]["role"], "user");
         assert_eq!(items[1]["content"][0]["type"], "input_image");
-        assert_eq!(
-            items[1]["content"][0]["image_url"],
-            format!("data:image/png;base64,{png}")
-        );
+        assert_eq!(items[1]["content"][0]["image_url"], url);
         assert_eq!(items[2]["content"][0]["text"], "Describe it");
         assert_eq!(items[2]["content"][1]["type"], "input_image");
         assert!(resumed.replay().iter().any(|event| {

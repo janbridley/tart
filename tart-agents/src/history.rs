@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 
 use crate::backends::openai_responses::{
-    InputContent, InputImageContent, InputMessage, InputRole, InputTextContent, image_content,
+    InputContent, InputImageContent, InputMessage, InputRole, image_content,
 };
 use crate::backends::{
     EasyInputContent, FunctionToolCall, InputItem, Item, MessageItem, OutputMessageContent,
@@ -172,12 +172,14 @@ impl Transcript {
             .collect()
     }
 
-    pub(crate) fn opening_user_line(&self) -> Option<String> {
-        self.locked().iter().find_map(|line| {
+    /// Opening line of the first user turn at or after a record index.
+    #[inline]
+    pub fn opening_user_line(&self, start: usize) -> Option<String> {
+        self.locked().iter().skip(start).find_map(|line| {
             let message = line.item.user_message()?;
             let text = message.text();
             let opening = text.lines().next().unwrap_or_default();
-            let count = if text.trim().is_empty() { message.image_count() } else { 0 };
+            let count = if text.trim().is_empty() { message.images().count() } else { 0 };
             Some(ImageAttachment::describe(opening, count))
         })
     }
@@ -201,17 +203,14 @@ impl Transcript {
         }
         let mut parts = Vec::with_capacity(images.len() + 1);
         if !text.is_empty() {
-            parts.push(InputContent::InputText(InputTextContent {
-                text,
-                ..Default::default()
-            }));
+            parts.push(text.into());
         }
         parts.extend(images.into_iter().map(image_content));
-        self.push(InputItem::Item(Item::Message(MessageItem::Input(InputMessage {
+        self.push(InputMessage {
             role: InputRole::User,
             content: parts,
             ..Default::default()
-        }))));
+        });
         Ok(())
     }
 
@@ -228,15 +227,6 @@ impl Transcript {
             .collect()
     }
 
-    /// Count the image parts in a recorded user turn.
-    #[inline]
-    pub fn user_image_count(&self, index: usize) -> usize {
-        self.locked()
-            .get(index)
-            .and_then(|line| line.item.user_message())
-            .map_or(0, |message| message.image_count())
-    }
-
     /// Record the assistant's final answer for the current turn.
     #[inline]
     pub fn push_assistant(&self, text: String) -> anyhow::Result<()> {
@@ -245,8 +235,8 @@ impl Transcript {
     }
 
     /// Append one item, stamped with the moment of its recording.
-    fn push(&self, item: InputItem) {
-        self.locked().push(RecordLine::fresh(item));
+    fn push(&self, item: impl Into<InputItem>) {
+        self.locked().push(RecordLine::fresh(item.into()));
     }
 
     /// Record one finished round under one lock: the provider's output items
@@ -394,10 +384,6 @@ impl UserMessage<'_> {
             _ => None,
         })
     }
-
-    fn image_count(&self) -> usize {
-        self.images().count()
-    }
 }
 
 /// The events one recorded item replays as, in live order.
@@ -405,7 +391,7 @@ fn replay_events(item: &InputItem) -> Vec<Progress> {
     if let Some(message) = item.user_message() {
         return vec![Progress::User(ImageAttachment::describe(
             &message.text(),
-            message.image_count(),
+            message.images().count(),
         ))];
     }
     match item {
@@ -533,20 +519,6 @@ mod tests {
             ],
         }))
         .unwrap()
-    }
-
-    /// Record one round as the loop does: the provider's items in stream
-    /// order, then the outputs of its calls.
-    fn round(
-        transcript: &Transcript,
-        items: Vec<InputItem>,
-        outputs: Vec<(FunctionToolCall, String)>,
-    ) {
-        let outputs = outputs
-            .into_iter()
-            .map(|(call, text)| (call, ToolResult::Text(text)))
-            .collect();
-        transcript.push_round(items, "", outputs);
     }
 
     #[test]
@@ -701,10 +673,10 @@ mod tests {
     fn a_recorded_turn_keeps_spec_order_and_round_trips_through_jsonl() {
         let transcript = Transcript::new().unwrap();
         transcript.push_user("run it".to_string()).unwrap();
-        round(
-            &transcript,
+        transcript.push_round(
             vec![reasoning("rs_0"), call(bash_call())],
-            vec![(bash_call(), "one\n".to_string())],
+            "",
+            vec![(bash_call(), ToolResult::Text("one\n".to_string()))],
         );
         transcript.push_assistant("done".to_string()).unwrap();
 
@@ -739,10 +711,13 @@ mod tests {
         worker.push_user("hello".to_string()).unwrap();
         let mut second = bash_call();
         second.call_id = "call_1".to_string();
-        round(
-            &worker,
+        worker.push_round(
             vec![call(bash_call()), call(second.clone())],
-            vec![(bash_call(), "one\n".to_string()), (second, "two\n".to_string())],
+            "",
+            vec![
+                (bash_call(), ToolResult::Text("one\n".to_string())),
+                (second, ToolResult::Text("two\n".to_string())),
+            ],
         );
 
         let items = serde_json::to_value(transcript.request_items()).unwrap();
@@ -767,7 +742,11 @@ mod tests {
             message(Role::System, "be terse".to_string()),
             message(Role::User, "hello".to_string()),
         ]);
-        round(&transcript, Vec::new(), vec![(bash_call(), "one\n".to_string())]);
+        transcript.push_round(
+            Vec::new(),
+            "",
+            vec![(bash_call(), ToolResult::Text("one\n".to_string()))],
+        );
         transcript.push_assistant("hi".to_string()).unwrap();
 
         transcript.clear();
@@ -791,10 +770,10 @@ mod tests {
         transcript.push_user("one".to_string()).unwrap();
         transcript.push_assistant("1".to_string()).unwrap();
         transcript.push_user("two".to_string()).unwrap();
-        round(
-            &transcript,
+        transcript.push_round(
             vec![reasoning("rs_0"), call(bash_call())],
-            vec![(bash_call(), "one\n".to_string())],
+            "",
+            vec![(bash_call(), ToolResult::Text("one\n".to_string()))],
         );
         transcript.push_assistant("2".to_string()).unwrap();
 
@@ -841,15 +820,15 @@ mod tests {
         transcript.push_user("run it".to_string()).unwrap();
         let mut second = bash_call();
         second.call_id = "call_1".to_string();
-        round(
-            &transcript,
+        transcript.push_round(
             vec![reasoning("rs_0"), call(bash_call()), call(second.clone())],
+            "",
             vec![
-                (bash_call(), "one\n".to_string()),
-                (second, "[exit 2]\ntwo\n".to_string()),
+                (bash_call(), ToolResult::Text("one\n".to_string())),
+                (second, ToolResult::Text("[exit 2]\ntwo\n".to_string())),
             ],
         );
-        round(&transcript, vec![answer()], vec![]);
+        transcript.push_round(vec![answer()], "", vec![]);
 
         let events = transcript.replay();
 

@@ -990,6 +990,7 @@ mod tests {
             .to_string()
     }
 
+    use crate::image::TEST_PNG;
     use crate::sandbox::live::skip_unless_live;
     use macro_rules_attribute::apply;
     use std::time::Instant;
@@ -1979,8 +1980,6 @@ mod tests {
         );
     }
 
-    const TEST_PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRosAAAAASUVORK5CYII=";
-
     fn png_file(dir: &Path) -> Read {
         use base64::{Engine as _, engine::general_purpose::STANDARD};
 
@@ -2002,10 +2001,8 @@ mod tests {
         let result = traced(&request, &|event| events.borrow_mut().push(event), || {
             Ok(read_file(&read, &mut Command::new("/usr/bin/perl")))
         });
-        let transcript = crate::Transcript::new().unwrap();
-        transcript.push_round(Vec::new(), "", vec![(request, result)]);
-        let item = &transcript.request_items()[1];
-        let wire = serde_json::to_value(item).unwrap();
+        let item = result.pair_with_call(&request);
+        let wire = serde_json::to_value(&item).unwrap();
         assert_eq!(wire["type"], "function_call_output");
         assert_eq!(wire["call_id"], "call_0");
         assert_eq!(wire["output"][0]["type"], "input_image");
@@ -2015,7 +2012,7 @@ mod tests {
         );
         assert_eq!(
             serde_json::from_value::<crate::backends::InputItem>(wire).unwrap(),
-            *item
+            item
         );
         assert!(matches!(
             events.borrow().as_slice(),

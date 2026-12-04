@@ -1286,7 +1286,6 @@ impl Pane {
         if image_row {
             let labels = (1..=self.images.len())
                 .map(|number| format!("[image #{number}]"))
-                .collect::<Vec<_>>()
                 .join(" ");
             let labels = ellipsize(&labels, width as usize);
             buf.set_span(
