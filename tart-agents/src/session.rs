@@ -14,7 +14,7 @@ use flate2::write::GzEncoder;
 use time::OffsetDateTime;
 
 use crate::backends::{InputItem, Item, Role};
-use crate::history::{RecordLine, Transcript, is_message, stamp_utc_at};
+use crate::history::{InputItemExt, RecordLine, Transcript, stamp_utc_at};
 use crate::progress::Progress;
 #[cfg(not(test))]
 use crate::usage;
@@ -138,7 +138,7 @@ impl Session {
     pub fn record(&mut self, transcript: &Transcript) -> anyhow::Result<()> {
         let lines = transcript.lines();
         // A session that has yet to hear from the user needs no file.
-        if self.path.is_none() && !lines.iter().any(|line| is_message(&line.item, Role::User)) {
+        if self.path.is_none() && !lines.iter().any(|line| line.item.is_message(Role::User)) {
             return Ok(());
         }
         let dir = self
@@ -240,12 +240,7 @@ pub fn list(root: &Path, project: &Path) -> anyhow::Result<Vec<(PathBuf, String)
 fn opening(path: &Path) -> String {
     read(path)
         .ok()
-        .and_then(|(lines, _)| {
-            Transcript::from_lines(lines)
-                .user_turns()
-                .first()
-                .map(|(_, text)| text.lines().next().unwrap_or_default().to_string())
-        })
+        .and_then(|(lines, _)| Transcript::from_lines(lines).opening_user_line(0))
         .unwrap_or_default()
 }
 
@@ -301,7 +296,7 @@ fn write(path: &Path, lines: &[RecordLine]) -> anyhow::Result<()> {
 fn parent_directory(path: &Path) -> &Path {
     path.parent()
         .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."))
+        .unwrap_or_else(|| Path::new("."))
 }
 
 fn lock_directory(dir: &Path) -> anyhow::Result<fs::File> {
@@ -427,6 +422,45 @@ mod tests {
     /// The moment `seconds` after the epoch.
     fn unix(seconds: i64) -> OffsetDateTime {
         OffsetDateTime::from_unix_timestamp(seconds).unwrap()
+    }
+
+    #[test]
+    fn image_only_session_round_trips_structured_input() {
+        use crate::image::TEST_PNG;
+
+        let root = tempfile::tempdir().unwrap();
+        let project = Path::new("/tmp/image-project");
+        let url = format!("data:image/png;base64,{TEST_PNG}");
+        let image = crate::ImageAttachment::from_data_url(&url).unwrap();
+        let transcript = Transcript::new().unwrap();
+        transcript
+            .push_user_with_images(String::new(), vec![image.clone()])
+            .unwrap();
+        transcript
+            .push_user_with_images("Describe it".to_string(), vec![image.clone(), image.clone()])
+            .unwrap();
+
+        let mut session = Session::start(root.path(), project);
+        session.record(&transcript).unwrap();
+        let (path, title) = list(root.path(), project).unwrap().remove(0);
+        assert_eq!(title, "[image attachment]");
+        let (resumed, _) = session.reopen(&path).unwrap();
+        assert_eq!(resumed.request_items(), transcript.request_items());
+        assert_eq!(
+            resumed.user_turns(),
+            [(1, String::new()), (2, "Describe it".to_string())]
+        );
+        assert_eq!(resumed.user_images(1), [image]);
+        let items = serde_json::to_value(resumed.request_items()).unwrap();
+        assert_eq!(items[1]["type"], "message");
+        assert_eq!(items[1]["role"], "user");
+        assert_eq!(items[1]["content"][0]["type"], "input_image");
+        assert_eq!(items[1]["content"][0]["image_url"], url);
+        assert_eq!(items[2]["content"][0]["text"], "Describe it");
+        assert_eq!(items[2]["content"][1]["type"], "input_image");
+        assert!(resumed.replay().iter().any(|event| {
+            matches!(event, Progress::User(text) if text == "Describe it\n[2 image attachments]")
+        }));
     }
 
     #[test]

@@ -7,7 +7,9 @@ use futures::future::{Either, select};
 use tokio::runtime::Runtime;
 
 use crate::backends::openai_responses::Responses;
-use crate::backends::{Event, FunctionToolCall, InputItem, Item, ReasoningEffort, Tool};
+use crate::backends::{
+    Event, FunctionToolCall, InputItem, Item, ReasoningEffort, Tool, ToolResult,
+};
 use crate::usage::MAIN_AGENT;
 use crate::{
     AgentId, Agents, CancelToken, MAIN, Progress, Provider, Transcript, debug, errors,
@@ -528,35 +530,35 @@ impl Agent {
                     break;
                 }
                 // Tool calls exit with errors/denial text/parse failures if they fail
-                let output = tools::execute(&call, &tooling, on_progress);
+                let mut output = tools::execute(&call, &tooling, on_progress);
                 // History keeps no more than the cap: an oversized output is
                 // spilled whole to a file the model can read back, noted with
                 // where it landed. A spill that cannot be written falls back
                 // to the head-and-tail excerpt rather than promising a file
                 // that does not exist.
-                let kept = if output.len() > tools::CONTENT_CAP
-                    && let Some((pointer, path)) = tools::spill_to_file(&output)
+                if let ToolResult::Text(text) = &mut output
+                    && text.len() > tools::CONTENT_CAP
                 {
-                    on_progress(Progress::Note(format!(
-                        "{} output spilled to {} (over {} KiB)",
-                        call.name,
-                        path.display(),
-                        tools::CONTENT_CAP / 1024
-                    )));
-                    pointer
-                } else if output.len() > tools::CONTENT_CAP {
-                    // The spill could not be written: say truncated, and
-                    // deliver the head-and-tail excerpt that implies.
-                    on_progress(Progress::Note(format!(
-                        "{} output truncated to {} KiB",
-                        call.name,
-                        tools::CONTENT_CAP / 1024
-                    )));
-                    tools::bounded(&output, tools::CONTENT_CAP)
-                } else {
-                    output
-                };
-                exchanges.push((call, kept));
+                    if let Some((pointer, path)) = tools::spill_to_file(text) {
+                        on_progress(Progress::Note(format!(
+                            "{} output spilled to {} (over {} KiB)",
+                            call.name,
+                            path.display(),
+                            tools::CONTENT_CAP / 1024
+                        )));
+                        *text = pointer;
+                    } else {
+                        // The spill could not be written: say truncated, and
+                        // deliver the head-and-tail excerpt that implies.
+                        on_progress(Progress::Note(format!(
+                            "{} output truncated to {} KiB",
+                            call.name,
+                            tools::CONTENT_CAP / 1024
+                        )));
+                        *text = tools::bounded(text, tools::CONTENT_CAP);
+                    }
+                }
+                exchanges.push((call, output));
             }
             // The record keeps finished reasoning even if cancellation skipped every call.
             transcript.push_round(items, &answer, exchanges);
