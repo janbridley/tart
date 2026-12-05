@@ -188,17 +188,7 @@ impl Policy {
     #[inline]
     pub fn add_writable_root<P: AsRef<Path>>(mut self, root: P) -> Result<Self> {
         let canonical = canonicalize_root(root.as_ref())?;
-        if let Some(read_only) = self
-            .read_only
-            .iter()
-            .find(|read_only| read_only.starts_with(&canonical) || canonical.starts_with(read_only))
-        {
-            anyhow::bail!(
-                "writable root {} overlaps read-only root {}",
-                canonical.display(),
-                read_only.display()
-            );
-        }
+        refuse_overlap("writable", &canonical, "read-only", &self.read_only)?;
         if !self.writable.contains(&canonical) {
             self.writable.push(canonical);
         }
@@ -214,17 +204,7 @@ impl Policy {
     #[inline]
     pub fn add_read_only_root<P: AsRef<Path>>(mut self, root: P) -> Result<Self> {
         let canonical = canonicalize_root(root.as_ref())?;
-        if let Some(writable) = self
-            .writable
-            .iter()
-            .find(|writable| writable.starts_with(&canonical) || canonical.starts_with(writable))
-        {
-            anyhow::bail!(
-                "read-only root {} overlaps writable root {}",
-                canonical.display(),
-                writable.display()
-            );
-        }
+        refuse_overlap("read-only", &canonical, "writable", &self.writable)?;
         if !self.read_only.contains(&canonical) {
             self.read_only.push(canonical);
         }
@@ -523,6 +503,21 @@ impl Policy {
 fn canonicalize_root(path: &Path) -> Result<PathBuf> {
     std::fs::canonicalize(path)
         .with_context(|| format!("failed to canonicalize sandbox root: {}", path.display()))
+}
+
+/// Refuse a `{kind} root` that contains, or lies inside, any `{other_kind} root`.
+fn refuse_overlap(kind: &str, canonical: &Path, other_kind: &str, other: &[PathBuf]) -> Result<()> {
+    if let Some(root) = other
+        .iter()
+        .find(|root| root.starts_with(canonical) || canonical.starts_with(root))
+    {
+        anyhow::bail!(
+            "{kind} root {} overlaps {other_kind} root {}",
+            canonical.display(),
+            root.display()
+        );
+    }
+    Ok(())
 }
 
 /// Test support for the live tests, which reach `sandbox-exec` through
