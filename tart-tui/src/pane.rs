@@ -1637,6 +1637,15 @@ mod tests {
         draw(|frame, area| pane.render(frame, area), size)
     }
 
+    /// The `ToolStart` that opens subagent `id`'s box on `task`.
+    fn agent_start(id: AgentId, task: &str) -> Progress {
+        Progress::ToolStart {
+            id: id.tag(),
+            name: AGENT_TOOL.to_string(),
+            arguments: task.to_string(),
+        }
+    }
+
     #[test]
     fn the_agent_block_is_right_aligned_on_its_bracket() {
         let area = Rect::new(0, 0, 20, 1);
@@ -1722,14 +1731,7 @@ mod tests {
         let id = AgentId::from(3);
         // What arrived before the swap: the opener (which opens the view on the task it
         // carries), an answer, and a call still running, plus a subagent's view
-        pane.child_event(
-            id,
-            &Progress::ToolStart {
-                id: id.tag(),
-                name: AGENT_TOOL.to_string(),
-                arguments: "map the module".to_string(),
-            },
-        );
+        pane.child_event(id, &agent_start(id, "map the module"));
         pane.child_event(id, &Progress::User("preamble\n\nmap the module".into()));
         pane.child_event(id, &Progress::Answer("on it".into()));
         pane.child_event(
@@ -1740,14 +1742,7 @@ mod tests {
                 arguments: r#"{"command":"cargo test"}"#.into(),
             },
         );
-        pane.child_event(
-            AgentId::from(4),
-            &Progress::ToolStart {
-                id: AgentId::from(4).tag(),
-                name: AGENT_TOOL.to_string(),
-                arguments: "elsewhere task".to_string(),
-            },
-        );
+        pane.child_event(AgentId::from(4), &agent_start(AgentId::from(4), "elsewhere task"));
         pane.child_event(AgentId::from(4), &Progress::Answer("elsewhere".into()));
         pane.observe(id, "map the module");
 
@@ -1846,14 +1841,7 @@ mod tests {
         await_outcome(&agents, &ids);
         let task = agents.task(ids[1]).expect("the watched child is registered");
         for id in ids {
-            pane.child_event(
-                id,
-                &Progress::ToolStart {
-                    id: id.tag(),
-                    name: AGENT_TOOL.to_string(),
-                    arguments: "tick".to_string(),
-                },
-            );
+            pane.child_event(id, &agent_start(id, "tick"));
         }
         pane.observe(ids[1], &task);
 
@@ -3364,14 +3352,7 @@ mod tests {
     fn unobserved_views_never_fold() {
         let (mut pane, _agent, _record, _wake, _agents) = setup_tests();
         let id = AgentId::from(1);
-        pane.child_event(
-            id,
-            &Progress::ToolStart {
-                id: id.tag(),
-                name: AGENT_TOOL.to_string(),
-                arguments: "probe".to_string(),
-            },
-        );
+        pane.child_event(id, &agent_start(id, "probe"));
         for round in 0..10 {
             pane.child_event(id, &Progress::Thinking(format!("round {round} reasoning ")));
             pane.child_event(
