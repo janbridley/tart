@@ -554,9 +554,34 @@ mod tests {
 
     use super::*;
     use crate::backends::openai_responses::WireTool;
-    use crate::sandbox::live::{skip_unless_live, skip_unless_networked};
+    use crate::sandbox::skip_unless_live;
     use crate::tools::tests::{TestSetup, call, execute_recorded};
     use macro_rules_attribute::apply;
+
+    /// The [`skip_unless_live!`] guard, for the one live test whose need is the
+    /// network the sandbox denies rather than `sandbox-exec` itself.
+    macro_rules! skip_unless_networked {
+        (
+            $(#[$meta:meta])*
+            $vis:vis fn $name:ident () { $($body:tt)* }
+        ) => {
+            $(#[$meta])*
+            $vis fn $name() {
+                if let Err(why) = $crate::sandbox::live::probe() {
+                    use std::io::Write as _;
+                    let current = std::thread::current();
+                    let name = current.name().unwrap_or("<unnamed>");
+                    let mut stderr = std::io::stderr().lock();
+                    let _ = writeln!(
+                        stderr,
+                        "note: skipping live test {name} (needs network the sandbox denies): {why}"
+                    );
+                    return;
+                }
+                $($body)*
+            }
+        };
+    }
 
     fn recorded(name: &str, arguments: &str) -> String {
         let rig = TestSetup::new(std::env::temp_dir());

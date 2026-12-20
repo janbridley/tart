@@ -33,9 +33,11 @@ openidconnect = { version = "4.1.0", default-features = false }
 security-framework = "3.7"
 tiny_http = "0.12"
 uuid = { version = "1.29.3", features = ["v4"] }
+yaps = { path = "../yaps" }
 
 [dev-dependencies]
-macro_rules_attribute = "0.2.3"
+macro_rules_attribute.workspace = true
+yaps = { path = "../yaps", features = ["live-tests"] }
 
 [lints]
 workspace = true

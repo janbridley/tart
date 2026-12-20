@@ -981,7 +981,7 @@ mod tests {
 
     use crate::ChatMode;
     use crate::image::TEST_PNG;
-    use crate::sandbox::live::skip_unless_live;
+    use crate::sandbox::skip_unless_live;
     use macro_rules_attribute::apply;
     use std::os::unix::fs::PermissionsExt as _;
     use std::path::Path;

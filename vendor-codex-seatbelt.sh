@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-DEST_DIR="tart-agents/src/sbpl"
+DEST_DIR="yaps/src/sbpl"
 COMMIT_HASH="be6e8eac029b183056b7e4402879f15d2c85f61b" #v0.147.0
 BASE_URL="https://raw.githubusercontent.com/openai/codex/${COMMIT_HASH}/codex-rs/sandboxing/src"
 

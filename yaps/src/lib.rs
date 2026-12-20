@@ -5,7 +5,7 @@
 //! arguments available as `"$1"`, `"$2"`, or `"$@"`.
 //!
 //! ```no_run
-//! use tart_agents::sandbox::Policy;
+//! use yaps::Policy;
 //! # fn main() -> anyhow::Result<()> {
 //! let policy = Policy::workspace(".")?;
 //! let out = policy.command("git").args(["status", "--short"]).output()?;
@@ -32,9 +32,8 @@
 //! - Standard input is [`Stdio::null`](std::process::Stdio::null) by default, and the
 //!   policy denies reads and writes on `/dev/tty` and the `/dev/ttys*` devices,
 //!   and on `/dev/ptmx`, so a detached multiplexer cannot daemonize.
-//! - The agent's Bash runner adds a timeout, cancellation and process group
-//!   cleanup. Detached processes can survive. Direct calls to the builders
-//!   leave process management to the caller.
+//! - The caller manages timeouts, cancellation and process group cleanup.
+//!   Detached processes can survive.
 //! - Homebrew under `/opt/homebrew` is readable and executable, minus `etc`,
 //!   `var`, `Caskroom`, `share`, and the brew runtime itself (`Library`, `Taps`),
 //!   so `brew` commands fail outright (see `sbpl/extras.sbpl`). Binaries outside
@@ -43,6 +42,9 @@
 //! - The GPU stays inaccessible unless [`Policy::allow_gpu`] opts in.
 //! - The final deny rules match specific secret names and extensions. Files
 //!   with other names in a readable directory can still contain sensitive data.
+
+#![cfg(target_os = "macos")]
+#![warn(missing_docs)]
 
 use std::ffi::{OsStr, OsString};
 use std::fmt::Write as _;
@@ -135,7 +137,7 @@ impl CompiledPolicy {
 }
 
 impl Policy {
-    /// Use tart's project defaults. Run in `root`, protect Git metadata and
+    /// Run in `root`, protect Git metadata and
     /// share the system temporary directories across calls and sessions.
     #[inline]
     pub fn workspace<P: AsRef<Path>>(root: P) -> Result<Self> {
@@ -468,8 +470,9 @@ fn writable_root(path: &Path) -> Result<PathBuf> {
 /// through the bash tool. Rather than parse that out of each failure, the
 /// [`skip_unless_live!`] guard probes once, up front, with the exact capability
 /// the tests need: applying a trivial allow-all profile.
-#[cfg(test)]
-pub(crate) mod live {
+#[cfg(any(test, feature = "live-tests"))]
+#[doc(hidden)]
+pub mod live {
     use std::process::Command;
     use std::sync::OnceLock;
 
@@ -478,7 +481,8 @@ pub(crate) mod live {
     ///
     /// The `Err` message is written for a model reading test output: it says
     /// the environment cannot run the test, not that the code is broken.
-    pub(crate) fn probe() -> Result<(), String> {
+    #[inline]
+    pub fn probe() -> Result<(), String> {
         static NESTING: OnceLock<Result<(), String>> = OnceLock::new();
         NESTING.get_or_init(probe_once).clone()
     }
@@ -516,6 +520,8 @@ pub(crate) mod live {
     /// Written for `#[apply(skip_unless_live!)]` above `#[test]`: the macro
     /// consumes the function, injects the guard as its first statement, and
     /// re-emits everything else (documents, `#[test]`, the body) untouched.
+    #[doc(hidden)]
+    #[macro_export]
     macro_rules! skip_unless_live {
         (
             $(#[$meta:meta])*
@@ -523,7 +529,7 @@ pub(crate) mod live {
         ) => {
             $(#[$meta])*
             $vis fn $name() {
-                if let Err(why) = $crate::sandbox::live::probe() {
+                if let Err(why) = $crate::live::probe() {
                     use std::io::Write as _;
                     let current = std::thread::current();
                     let name = current.name().unwrap_or("<unnamed>");
@@ -538,33 +544,6 @@ pub(crate) mod live {
             }
         };
     }
-    pub(crate) use skip_unless_live;
-
-    /// The [`skip_unless_live!`] guard, for the one live test whose need is the
-    /// network the sandbox denies rather than `sandbox-exec` itself.
-    macro_rules! skip_unless_networked {
-        (
-            $(#[$meta:meta])*
-            $vis:vis fn $name:ident () { $($body:tt)* }
-        ) => {
-            $(#[$meta])*
-            $vis fn $name() {
-                if let Err(why) = $crate::sandbox::live::probe() {
-                    use std::io::Write as _;
-                    let current = std::thread::current();
-                    let name = current.name().unwrap_or("<unnamed>");
-                    let mut stderr = std::io::stderr().lock();
-                    let _ = writeln!(
-                        stderr,
-                        "note: skipping live test {name} (needs network the sandbox denies): {why}"
-                    );
-                    return;
-                }
-                $($body)*
-            }
-        };
-    }
-    pub(crate) use skip_unless_networked;
 }
 
 #[cfg(test)]
@@ -573,7 +552,6 @@ mod tests {
 
     use std::ffi::OsStr;
 
-    use super::live::skip_unless_live;
     use super::*;
     use macro_rules_attribute::apply;
 
