@@ -35,6 +35,16 @@ pub enum ChatMode {
     Chat,
 }
 
+impl ChatMode {
+    pub(crate) fn restriction(self, tool: &str) -> Option<&'static str> {
+        match self {
+            Self::Chat if !matches!(tool, "search" | "fetch") => Some("chat"),
+            Self::Plan if tool == "edit" => Some("plan"),
+            _ => None,
+        }
+    }
+}
+
 /// A Responses-API model configured to run the tart tool loop.
 #[derive(Clone)]
 pub struct Agent {
@@ -201,18 +211,15 @@ impl Agent {
     ///
     /// Plan mode withholds the `edit` tool, chat mode removes all but web tools.
     fn tools_for(&self) -> Vec<Tool> {
-        if self.mode == ChatMode::Chat {
-            return tools::search().into_iter().chain([tools::fetch()]).collect();
-        }
-        [tools::bash(), tools::read()]
+        [tools::bash(), tools::read(), tools::edit()]
             .into_iter()
-            .chain((self.mode == ChatMode::Default).then_some(tools::edit()))
             .chain(tools::search().into_iter().chain([tools::fetch()]))
             .chain(
                 self.subagents
                     .iter()
                     .flat_map(|_| [tools::spawn_agent(), tools::check_agent()]),
             )
+            .filter(|tool| self.mode.restriction(&tool.name).is_none())
             .collect()
     }
 
@@ -539,7 +546,7 @@ impl Agent {
                 if let ToolResult::Text(text) = &mut output
                     && text.len() > tools::CONTENT_CAP
                 {
-                    if let Some((pointer, path)) = tools::spill_to_file(text) {
+                    if let Some((pointer, path)) = tools::spill_to_file(&policy, text) {
                         on_progress(Progress::Note(format!(
                             "{} output spilled to {} (over {} KiB)",
                             call.name,
@@ -644,7 +651,8 @@ mod tests {
     /// the `edit` tool.
     #[test]
     fn plan_mode_is_read_only_and_drops_edit() {
-        let policy = Policy::new(std::env::temp_dir()).expect("temp dir is a valid root");
+        let project = tempfile::tempdir().expect("temporary workspace");
+        let policy = Policy::workspace(project.path()).expect("valid workspace");
         let mut agent = Agent::new("http://localhost:9", "key", "model", policy);
         agent.set_subagents(Arc::new(Agents::new(|_, _| ())));
 
@@ -659,11 +667,10 @@ mod tests {
         // Plan: the workspace is not writable, the temp scratch alone is, and not edit
         agent.set_mode(ChatMode::Plan);
         let plan = agent.policy();
-        let writable = plan.writable_roots();
-        assert_eq!(writable.len(), 1, "exactly the scratch root: {writable:?}");
+        assert_eq!(plan.writable_roots(), [] as [std::path::PathBuf; 0]);
         let scratch =
             std::fs::canonicalize(std::env::temp_dir()).expect("the temp dir canonicalizes");
-        assert_eq!(writable[0], scratch);
+        assert_eq!(plan.scratch_roots().next(), Some(scratch.as_path()));
         let plan_tools = agent.tools_for();
         let offered = names(&plan_tools);
         assert!(!offered.contains(&"edit"));
@@ -700,7 +707,7 @@ mod tests {
     /// An agent whose backend serves `rounds` in turn, each stream held open
     /// after its events when `hold` is set.
     fn scripted(rounds: Vec<Vec<ResponseStreamEvent>>, hold: bool) -> Agent {
-        let policy = Policy::new(std::env::temp_dir()).expect("temp dir is a valid root");
+        let policy = Policy::workspace(std::env::temp_dir()).expect("temp dir is a valid root");
         let mut agent = Agent::new("http://unused", "key", "model", policy);
         agent.backend = Responses::scripted(rounds, hold);
         agent

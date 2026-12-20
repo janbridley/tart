@@ -135,7 +135,7 @@ pub(in crate::tools) fn run_search(search: &Search) -> ToolOutput {
             let text = if landed_kill(run.killed, status).is_some() {
                 timeout_text(&text, SEARCH_TIMEOUT)
             } else {
-                command_text(&text, status, false, false)
+                command_text(&text, status, false, None)
             };
             ToolOutput::new(text, status.code())
         }

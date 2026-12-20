@@ -1,74 +1,51 @@
 //! Run commands inside the macOS Seatbelt sandbox.
 //!
-//! A [`Policy`] allows for rust-native configuration of `sandbox-exec` policies for
-//! efficient sandboxing. [`Policy::command`] returns a [`std::process::Command`] that
-//! runs the program under that policy:
-//!
-//! The examples are `no_run`: they reach `sandbox-exec`, which cannot nest
-//! inside an existing sandbox, so their runtime behavior is covered by the
-//! guarded live tests in this module instead of here.
+//! Use [`Policy::workspace`] for a project. [`Policy::command`] passes arguments
+//! directly to a program. [`Policy::bash`] runs a script and makes subsequent
+//! arguments available as `"$1"`, `"$2"`, or `"$@"`.
 //!
 //! ```no_run
 //! use tart_agents::sandbox::Policy;
 //! # fn main() -> anyhow::Result<()> {
-//! let policy = Policy::new(std::env::current_dir()?)?.exclude_git();
-//! let out = policy.command("echo").arg("hello!").output()?;
+//! let policy = Policy::workspace(".")?;
+//! let out = policy.command("git").args(["status", "--short"]).output()?;
 //! assert!(out.status.success());
-//! assert_eq!(String::from_utf8_lossy(&out.stdout), "hello!\n");
 //!
-//! // The cleared environment can be extended as usual:
-//! let var_value = "env_hello!";
-//! let out = policy
-//!     .command("printenv")
-//!     .arg("GREETING")
-//!     .env("GREETING", &var_value)
-//!     .output()?;
+//! let name = "release notes (draft).txt";
+//! let out = policy.bash(r#"printf '%s\n' "$1" > "$2""#)
+//!     .args(["hello!", name]).output()?;
 //! assert!(out.status.success());
-//! assert_eq!(String::from_utf8_lossy(&out.stdout).trim_end(), var_value);
 //! # Ok(())
 //! # }
 //! ```
 //!
-//! The module is built for running commands requested by a model, so it is
-//! deny-by-default beyond the filesystem grants:
+//! Both builders return [`std::process::Command`]. The script is code. Pass
+//! variable data separately and quote its expansion in the script. Only give
+//! trusted callers control over the command builder, including the environment,
+//! inherited file descriptors and working directory.
 //!
-//! - Network access is denied (the base profile is `(deny default)`).
-//! - The child environment is cleared except for a minimal `PATH` (the system
-//!   directories, led by `/opt/homebrew/bin` when present so brew's `python3`
-//!   shadows the system one, plus `~/.cargo/bin`), the
-//!   granted temp directory (`TMPDIR`, `MPLCONFIGDIR` so matplotlib caches
-//!   in scratch instead of the unreadable home directory, and
-//!   `CLANG_MODULE_CACHE_PATH` so swift/clang compiles do too), and `HOME`,
-//!   so paths like `~/.cargo` resolve.
-//!   With the environment cleared, secrets held by the caller cannot be printed
-//!   into captured output. Re-add variables with the usual `std` methods.
-//! - Git's global and system configuration are voided
-//!   (`GIT_CONFIG_GLOBAL=/dev/null`, `GIT_CONFIG_NOSYSTEM=1`), providing what is
-//!   effectively a read-only git tool.
+//! - The profile denies network access apart from the platform syslog socket.
+//! - Commands start with a minimal `PATH`, `HOME`, scratch paths for temporary
+//!   files and compiler caches, and Git's global and system configuration disabled.
+//! - [`Policy::workspace`] shares `/tmp`, `/var/tmp` and `TMPDIR` with other sessions.
+//!   Explicit read-only roots and exclusions take precedence over those grants.
 //! - Standard input is [`Stdio::null`](std::process::Stdio::null) by default, and the
 //!   policy denies reads and writes on `/dev/tty` and the `/dev/ttys*` devices,
 //!   and on `/dev/ptmx`, so a detached multiplexer cannot daemonize.
-//! - Process lifetime is bounded by the runner rather than the sandbox. At a call's end
-//!   it kills the command's whole process group, which still reaches the group's
-//!   members after the shell is reaped. Backgrounded work (`nohup ... & disown`,
-//!   nested subshells) die with the call, and a timeout or cancel also takes the
-//!   own-pgroup jobs that still hang from the shell's parent chain. The pty master and
-//!   the multiplexers' sockets are denied outright, so a detached multiplexer
-//!   (`screen -dm`) can never run its command. Work that left the group and the chain
-//!   (`set -m` at a natural end, `setsid` daemons) escapes. Since `signal` and
-//!   `process-info*` are scoped to `same-sandbox` while every call compiles its own
-//!   profile, no later call can see or signal it.
+//! - The agent's Bash runner adds a timeout, cancellation and process group
+//!   cleanup. Detached processes can survive. Direct calls to the builders
+//!   leave process management to the caller.
 //! - Homebrew under `/opt/homebrew` is readable and executable, minus `etc`,
 //!   `var`, `Caskroom`, `share`, and the brew runtime itself (`Library`, `Taps`),
 //!   so `brew` commands fail outright (see `sbpl/extras.sbpl`). Binaries outside
 //!   that prefix stay unexecutable: [`Policy::add_read_only_root`] grants
 //!   reads, not `file-map-executable`.
 //! - The GPU stays inaccessible unless [`Policy::allow_gpu`] opts in.
-//! - Non-public data: `.ssh` and `id_*` keys, `.env`-style files, registry
-//!   and cloud credentials, `*.pem`/`*.key`-style extensions (see `sbpl/secrets.sbpl`)
-//!   is denied reads, writes, and existence tests under *every* policy.
+//! - The final deny rules match specific secret names and extensions. Files
+//!   with other names in a readable directory can still contain sensitive data.
 
 use std::ffi::{OsStr, OsString};
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -121,22 +98,18 @@ const SECRETS: &str = include_str!("sbpl/secrets.sbpl");
 
 /// A macOS Seatbelt sandbox profile under which commands can be run.
 ///
-/// The profile grants write access to a set of canonicalized roots (the
-/// environment temp directory is included when resolvable), read access to
-/// everything the vendored platform defaults cover, and nothing else the
-/// module docs do not already disclaim. Build one with [`Policy::new`], then
-/// run commands via [`Policy::command`].
+/// [`Policy::workspace`] sets the working directory and protects Git metadata.
+/// [`Policy::new`] grants one directory. Add scratch directories, Git protection
+/// and other grants explicitly when building a custom policy.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Policy {
     /// Paths that are *writable* in the sandboxed environment.
     writable: Vec<PathBuf>,
     read_only: Vec<PathBuf>,
     /// Subpaths (e.g. `.git`) that are kept read-only inside every writable root.
-    excluded: Vec<OsString>,
-    /// The canonicalized temp directory granted as a writable root, if available.
-    ///
-    /// This path becomes `TMPDIR` in the sandboxed environment.
-    temp: Option<PathBuf>,
+    excluded: Vec<PathBuf>,
+    cwd: Option<PathBuf>,
+    scratch: Vec<PathBuf>,
     /// Whether the GPU grants from `sbpl/gpu.sbpl` (Metal compute) render.
     /// Kernel-reachable surface, so opt-in via [`Policy::allow_gpu`].
     gpu: bool,
@@ -146,88 +119,67 @@ pub struct Policy {
 #[derive(Debug)]
 struct CompiledPolicy {
     text: String,
-    params: Vec<(String, OsString)>,
+    params: Vec<OsString>,
+}
+
+impl CompiledPolicy {
+    fn bind(&mut self, name: &str, path: &Path) {
+        let mut arg = OsString::from(format!("-D{name}="));
+        arg.push(path);
+        self.params.push(arg);
+    }
+
+    fn rule(&mut self, action: &str, name: &str) {
+        let _ = writeln!(self.text, r#"({action} (subpath (param "{name}")))"#);
+    }
 }
 
 impl Policy {
-    /// Creates a policy granting write access to `writable_root` and `TMPDIR`.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when `writable_root` does not exist or cannot be
-    /// canonicalized. An unresolvable temp directory is skipped rather than
-    /// failing the policy.
+    /// Use tart's project defaults. Run in `root`, protect Git metadata and
+    /// share the system temporary directories across calls and sessions.
     #[inline]
-    pub fn new<P: AsRef<Path>>(writable_root: P) -> Result<Self> {
-        let mut policy = Self {
-            writable: vec![canonicalize_root(writable_root.as_ref())?],
-            read_only: Vec::new(),
-            excluded: Vec::new(),
-            temp: None,
-            gpu: false,
-        };
-        if let Some(temp) = std::env::var_os("TMPDIR").filter(|temp| !temp.is_empty())
-            && let Ok(canonical) = canonicalize_root(Path::new(&temp))
-        {
-            if !policy.writable.contains(&canonical) {
-                policy.writable.push(canonical.clone());
-            }
-            policy.temp = Some(canonical);
-        }
-        Ok(policy)
+    pub fn workspace<P: AsRef<Path>>(root: P) -> Result<Self> {
+        let mut policy = Self::new(root)?.exclude_git();
+        policy.cwd = policy.writable.first().cloned();
+        let temp = std::env::temp_dir();
+        anyhow::ensure!(temp.is_absolute(), "TMPDIR must be an absolute path");
+        policy
+            .add_scratch_root(temp)?
+            .add_scratch_root("/tmp")?
+            .add_scratch_root("/var/tmp")
     }
 
-    /// Grant write access to another existing directory.
-    ///
-    /// Duplicate paths are ignored.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when `root` does not exist, cannot be canonicalized, or
-    /// overlaps a read-only root.
+    /// Grant writes to one existing directory without shared scratch.
+    /// Writable roots cannot cover the filesystem root or home directory.
     #[inline]
-    pub fn add_writable_root<P: AsRef<Path>>(mut self, root: P) -> Result<Self> {
-        let canonical = canonicalize_root(root.as_ref())?;
-        if let Some(read_only) = self
-            .read_only
-            .iter()
-            .find(|read_only| read_only.starts_with(&canonical) || canonical.starts_with(read_only))
-        {
-            anyhow::bail!(
-                "writable root {} overlaps read-only root {}",
-                canonical.display(),
-                read_only.display()
-            );
-        }
-        if !self.writable.contains(&canonical) {
-            self.writable.push(canonical);
-        }
+    pub fn new<P: AsRef<Path>>(root: P) -> Result<Self> {
+        Self::no_access().add_writable_root(root)
+    }
+
+    /// Grant scratch space in both normal and read-only mode. The first scratch
+    /// directory outside the read-only roots supplies `TMPDIR` and cache paths.
+    #[inline]
+    pub fn add_scratch_root<P: AsRef<Path>>(mut self, root: P) -> Result<Self> {
+        push_unique(&mut self.scratch, writable_root(root.as_ref())?);
         Ok(self)
     }
 
-    /// Grants read-only access to another existing directory
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when `root` does not exist, cannot be canonicalized, or
-    /// overlaps a writable root.
+    /// Grant writes to another directory disjoint from explicit read-only roots.
+    #[inline]
+    pub fn add_writable_root<P: AsRef<Path>>(mut self, root: P) -> Result<Self> {
+        let root = writable_root(root.as_ref())?;
+        check_overlap(&root, &self.read_only)?;
+        push_unique(&mut self.writable, root);
+        Ok(self)
+    }
+
+    /// Grant reads and deny writes, including within shared scratch directories.
+    /// Explicit read-only and writable roots must be disjoint.
     #[inline]
     pub fn add_read_only_root<P: AsRef<Path>>(mut self, root: P) -> Result<Self> {
-        let canonical = canonicalize_root(root.as_ref())?;
-        if let Some(writable) = self
-            .writable
-            .iter()
-            .find(|writable| writable.starts_with(&canonical) || canonical.starts_with(writable))
-        {
-            anyhow::bail!(
-                "read-only root {} overlaps writable root {}",
-                canonical.display(),
-                writable.display()
-            );
-        }
-        if !self.read_only.contains(&canonical) {
-            self.read_only.push(canonical);
-        }
+        let root = canonicalize_root(root.as_ref())?;
+        check_overlap(&root, &self.writable)?;
+        push_unique(&mut self.read_only, root);
         Ok(self)
     }
 
@@ -235,64 +187,38 @@ impl Policy {
     ///
     /// # Errors
     ///
-    /// Returns an error for an empty, absolute, or root-escaping path; to
-    /// exclude one specific location, join it onto the root before calling.
+    /// Reject empty and absolute paths and any parent component.
     #[inline]
     pub fn exclude<P: AsRef<Path>>(mut self, path: P) -> Result<Self> {
-        let relative = path.as_ref();
-        let raw = relative.as_os_str();
-        anyhow::ensure!(!raw.is_empty(), "exclusion path is empty");
-        anyhow::ensure!(
-            relative.is_relative(),
-            "exclusion {} is absolute",
-            relative.display()
-        );
-        // Count depth so `..` may only cancel components it stays under.
-        let mut depth = 0usize;
-        for component in relative.components() {
+        use std::path::Component;
+        let path = path.as_ref();
+        anyhow::ensure!(!path.as_os_str().is_empty(), "exclusion path is empty");
+        anyhow::ensure!(path.is_relative(), "exclusion {} is absolute", path.display());
+        let mut relative = PathBuf::new();
+        path.components().try_for_each(|component| {
             match component {
-                std::path::Component::CurDir => {}
-                std::path::Component::ParentDir => {
-                    anyhow::ensure!(
-                        depth > 0,
-                        "exclusion {} escapes the writable root",
-                        relative.display()
-                    );
-                    depth -= 1;
-                }
-                _ => depth += 1,
+                Component::Normal(name) => relative.push(name),
+                Component::CurDir => {}
+                _ => anyhow::bail!("exclusion {} contains a parent component", path.display()),
             }
-        }
+            Ok(())
+        })?;
         anyhow::ensure!(
-            depth > 0,
+            !relative.as_os_str().is_empty(),
             "exclusion {} resolves to a writable root itself",
-            relative.display()
+            path.display()
         );
-        let relative = raw.to_owned();
-        if !self.excluded.contains(&relative) {
-            self.excluded.push(relative);
-        }
+        push_unique(&mut self.excluded, relative);
         Ok(self)
     }
 
-    /// Drop every write grant but the temp directory, leaving reads as they are.
+    /// Protect every explicitly granted directory against writes.
     ///
-    /// Plan mode allows reads to all paths normal mode can edit, but the workspace is
-    /// not writable. `/tmp` is writable as scratch space for compiler outputs/tests.
+    /// Scratch remains writable outside the protected paths.
     #[must_use]
     #[inline]
     pub fn read_only(mut self) -> Self {
-        let temp = self.temp.clone();
-        let mut writable = Vec::new();
-        for root in std::mem::take(&mut self.writable) {
-            if Some(&root) == temp.as_ref() {
-                writable.push(root);
-            } else if !self.read_only.contains(&root) {
-                self.read_only.push(root);
-            }
-        }
-        self.writable = writable;
-        self.excluded.clear();
+        self.read_only.append(&mut self.writable);
         self
     }
 
@@ -304,19 +230,17 @@ impl Policy {
             writable: Vec::new(),
             read_only: Vec::new(),
             excluded: Vec::new(),
-            temp: None,
+            cwd: None,
+            scratch: Vec::new(),
             gpu: false,
         }
     }
 
-    /// Convenience for [`Policy::exclude`] with `.git`.
+    /// Keep `.git` read-only at every depth, including in nested repositories.
     #[must_use]
     #[inline]
     pub fn exclude_git(mut self) -> Self {
-        let git = OsString::from(".git");
-        if !self.excluded.contains(&git) {
-            self.excluded.push(git);
-        }
+        push_unique(&mut self.excluded, PathBuf::from(".git"));
         self
     }
 
@@ -345,51 +269,41 @@ impl Policy {
         self.compile().text
     }
 
-    /// A [`Command`] for `program` that runs under this policy:
-    /// `sandbox-exec -p <render()> -DNAME=value ... -- <program>`.
-    ///
-    /// The command starts from a cleared environment (a minimal `PATH`, plus
-    /// `TMPDIR` for the granted temp directory, `HOME` so `~` paths resolve,
-    /// and git's global and system configuration voided; see the module docs)
-    /// and null standard input. The command and all of its children inherit the
-    /// sandbox.
-    ///
-    /// ```no_run
-    /// use tart_agents::sandbox::Policy;
-    /// # fn main() -> anyhow::Result<()> {
-    /// let policy = Policy::new(std::env::temp_dir())?.exclude_git();
-    /// let status = policy.command("/usr/bin/true").status()?;
-    /// assert!(status.success());
-    /// # Ok(())
-    /// # }
-    /// ```
+    /// Run a Bash script. Each subsequent [`Command::arg`] supplies one
+    /// positional parameter starting at `$1`. Quote expansions such as `"$@"`.
+    #[must_use]
+    #[inline]
+    pub fn bash<S: AsRef<OsStr>>(&self, script: S) -> Command {
+        let mut cmd = self.command("/bin/bash");
+        cmd.args(["--noprofile", "--norc", "-c", "--"])
+            .arg(script)
+            .arg("/bin/bash");
+        cmd
+    }
+
+    /// Build a sandboxed command with a cleared environment and null stdin.
+    /// Use [`Command::arg`] to pass data literally to the program.
     #[must_use]
     #[inline]
     pub fn command<S: AsRef<OsStr>>(&self, program: S) -> Command {
         let compiled = self.compile();
         let mut cmd = Command::new(SANDBOX_EXEC);
-        cmd.arg("-p").arg(compiled.text);
-        for (name, value) in &compiled.params {
-            let mut arg = OsString::from(format!("-D{name}="));
-            arg.push(value);
-            cmd.arg(arg);
-        }
-        cmd.arg("--").arg(program.as_ref());
+        cmd.arg("-p")
+            .arg(compiled.text)
+            .args(compiled.params)
+            .arg("--")
+            .arg(program);
 
-        // Clear the environment. HOME passes through so `~/xyz` paths expand correctly.
-        //
-        // HOME is *not* readable or writable!
+        if let Some(cwd) = &self.cwd {
+            cmd.current_dir(cwd);
+        }
         cmd.env_clear().env("PATH", sandboxed_path()).stdin(Stdio::null());
-        // Git would fails trying to read `~/.gitconfig` (HOME is unreadable)
-        // so we void its global and system configuration.
-        // Repository-local configuration still applies, and with `.git`
-        // write-excluded the model's git is read-only.
         cmd.env("GIT_CONFIG_GLOBAL", "/dev/null")
             .env("GIT_CONFIG_NOSYSTEM", "1");
         if let Some(home) = std::env::var_os("HOME").filter(|home| !home.is_empty()) {
             cmd.env("HOME", home);
         }
-        if let Some(temp) = &self.temp {
+        if let Some(temp) = self.scratch_roots().next() {
             cmd.env("TMPDIR", temp);
             // matplotlib needs a writable config dir; home is unreadable.
             cmd.env("MPLCONFIGDIR", temp.join("matplotlib"));
@@ -398,115 +312,101 @@ impl Policy {
         cmd
     }
 
-    /// The writable roots, in grant order.
+    /// Project write grants in grant order, separate from [`Self::scratch_roots`].
     #[must_use]
     #[inline]
     pub fn writable_roots(&self) -> &[PathBuf] {
         &self.writable
     }
 
-    /// Render the base policy, the generated rules, the platform defaults, and
-    /// the tart extras into a final profile.
-    fn compile(&self) -> CompiledPolicy {
-        let mut params = Vec::new();
-        let mut read_rules = Vec::new();
-        let mut write_rules = Vec::new();
-        let mut deny_rules = Vec::new();
-
-        for (i, root) in self.writable.iter().enumerate() {
-            let name = format!("WRITABLE_ROOT_{i}");
-            params.push((name.clone(), root.clone().into_os_string()));
-            // Unguarded so excluded subpaths stay readable, just not writable.
-            read_rules.push(format!(r#"(allow file-read* (subpath (param "{name}")))"#));
-
-            let excluded = self.resolve_exclusions(root);
-            if excluded.is_empty() {
-                write_rules.push(format!(r#"(allow file-write* (subpath (param "{name}")))"#));
-            } else {
-                let mut guards = vec![format!(r#"(subpath (param "{name}"))"#)];
-                for (j, excluded) in excluded.iter().enumerate() {
-                    let excluded_name = format!("{name}_EXCLUDED_{j}");
-                    params.push((excluded_name.clone(), excluded.clone().into_os_string()));
-                    // Denies always overwrite approvals if conflicting
-                    deny_rules.push(format!(
-                        r#"(deny file-write* (literal (param "{excluded_name}")) (subpath (param "{excluded_name}")))"#
-                    ));
-                    guards.push(format!(r#"(require-not (literal (param "{excluded_name}")))"#));
-                    guards.push(format!(r#"(require-not (subpath (param "{excluded_name}")))"#));
-                }
-                write_rules.push(format!(
-                    "(allow file-write*\n  (require-all\n    {}))",
-                    guards.join("\n    ")
-                ));
-            }
-        }
-
-        for (i, root) in self.read_only.iter().enumerate() {
-            let name = format!("READABLE_ROOT_{i}");
-            params.push((name.clone(), root.clone().into_os_string()));
-            read_rules.push(format!(r#"(allow file-read* (subpath (param "{name}")))"#));
-        }
-
-        // Deny raw ttys to prevent sidechannel attacks
-        deny_rules.push(
-            r#"(deny file-read-data file-write-data file-ioctl (regex #"^/dev/ttys[0-9]+$"))"#
-                .to_owned(),
-        );
-        deny_rules.push(r#"(deny file-read-data file-write-data (literal "/dev/tty"))"#.to_owned());
-        // Deny the pty master outright: a non-interactive call has no terminal to lose
-        // This overrides the base policy's `openpty()` allowance, so `screen -dm` and
-        // `tmux new -d` can never open a window.
-        deny_rules
-            .push(r#"(deny file-read* file-write* file-ioctl (literal "/dev/ptmx"))"#.to_owned());
-        // Deny the multiplexers' sockets too: this makes `screen -dm` fail loudly
-        // instead of leaving a daemon that can never run anything.
-        if let Some(temp) = &self.temp {
-            deny_rules.push(format!(
-                r#"(deny file-write* (subpath "{}"))"#,
-                temp.join(".screen").display()
-            ));
-        }
-        deny_rules.push(r#"(deny file-write* (subpath "/tmp/.screen"))"#.to_owned());
-        deny_rules
-            .push(r#"(deny file-write* (regex #"^/(private/)?tmp/tmux-[0-9]+(/|$)"))"#.to_owned());
-
-        let mut text = String::from(BASE_POLICY);
-        for section in [&read_rules, &write_rules] {
-            if !section.is_empty() {
-                text.push('\n');
-                text.push_str(&section.join("\n"));
-            }
-        }
-        text.push('\n');
-        text.push_str(PLATFORM_DEFAULTS);
-        text.push('\n');
-        text.push_str(EXTRAS);
-        if self.gpu {
-            text.push('\n');
-            text.push_str(GPU);
-        }
-        if !deny_rules.is_empty() {
-            text.push('\n');
-            text.push_str(&deny_rules.join("\n"));
-        }
-        text.push('\n');
-        text.push_str(SECRETS);
-
-        CompiledPolicy { text, params }
+    /// Scratch roots in grant order, omitting those covered by read-only roots.
+    #[inline]
+    pub fn scratch_roots(&self) -> impl Iterator<Item = &Path> {
+        self.scratch
+            .iter()
+            .map(PathBuf::as_path)
+            .filter(|dir| !self.read_only.iter().any(|root| dir.starts_with(root)))
     }
 
-    /// Resolve the recorded exclusion specs against `root`, canonicalizing each if possible.
+    fn compile(&self) -> CompiledPolicy {
+        if self.writable.is_empty() && self.read_only.is_empty() && self.scratch.is_empty() {
+            return CompiledPolicy {
+                text: format!("(version 1)\n(deny default)\n{SECRETS}"),
+                params: Vec::new(),
+            };
+        }
+
+        let mut profile = CompiledPolicy {
+            text: [
+                BASE_POLICY,
+                PLATFORM_DEFAULTS,
+                EXTRAS,
+                if self.gpu { GPU } else { "" },
+                "",
+            ]
+            .join("\n"),
+            params: Vec::new(),
+        };
+        if let Some(home) = std::env::home_dir()
+            && let Ok(home) = home.canonicalize()
+            && home.parent() == Some(Path::new("/Users"))
+        {
+            profile.bind("HOME", &home);
+            profile.text.push_str(include_str!("sbpl/home.sbpl"));
+        }
+        let mut protected = Vec::new();
+        let writable = self.writable.iter().map(PathBuf::as_path);
+        let scratch = self
+            .scratch_roots()
+            .filter(|root| !self.writable.iter().any(|p| p == root));
+        let grants = writable
+            .chain(scratch)
+            .enumerate()
+            .map(|(i, root)| (root, format!("WRITABLE_ROOT_{i}"), "allow file-write*"));
+        let reads =
+            self.read_only.iter().enumerate().map(|(i, root)| {
+                (root.as_path(), format!("READABLE_ROOT_{i}"), "deny file-write*")
+            });
+        for (root, name, writes) in grants.chain(reads) {
+            profile.bind(&name, root);
+            profile.rule("allow file-read*", &name);
+            profile.rule(writes, &name);
+            for (j, path) in self.resolve_exclusions(root).iter().enumerate() {
+                let excluded = format!("{name}_EXCLUDED_{j}");
+                profile.bind(&excluded, path);
+                protected.push(excluded);
+            }
+        }
+
+        for name in protected {
+            profile.rule("deny file-write*", &name);
+        }
+        if self.excluded.iter().any(|path| path == Path::new(".git")) {
+            profile.text.push_str(
+                r#"(deny file-write* (regex #"(^|/)\.[gG][iI][tT](/|$)"))
+"#,
+            );
+        }
+        if let Some(temp) = self.scratch_roots().next() {
+            profile.bind("SCREEN_DIR", &temp.join(".screen"));
+            profile.rule("deny file-write*", "SCREEN_DIR");
+        }
+        profile.text.push_str(include_str!("sbpl/terminal.sbpl"));
+        profile.text.push_str(SECRETS);
+        profile
+    }
+
     fn resolve_exclusions(&self, root: &Path) -> Vec<PathBuf> {
         let mut excluded = Vec::new();
         for spec in &self.excluded {
             let candidate = root.join(spec);
-            let resolved = match std::fs::canonicalize(&candidate) {
-                Ok(resolved) if resolved != root && resolved.starts_with(root) => resolved,
-                _ => candidate.clone(),
-            };
-            for path in [candidate, resolved] {
-                if path != *root && !excluded.contains(&path) {
-                    excluded.push(path);
+            push_unique(&mut excluded, candidate.clone());
+            for ancestor in candidate.ancestors().take_while(|p| *p != root) {
+                if let Ok(mut resolved) = ancestor.canonicalize() {
+                    resolved
+                        .extend(candidate.strip_prefix(ancestor).expect("ancestor").components());
+                    push_unique(&mut excluded, resolved);
+                    break;
                 }
             }
         }
@@ -514,15 +414,49 @@ impl Policy {
     }
 }
 
-/// Canonicalize a granted root.
-///
-/// # Errors
-///
-/// Returns an error naming `path` when it cannot be canonicalized, most
-/// commonly because it does not exist. Canonical paths are required.
+fn push_unique(paths: &mut Vec<PathBuf>, path: PathBuf) {
+    if !paths.contains(&path) {
+        paths.push(path);
+    }
+}
+
+fn check_overlap(root: &Path, other: &[PathBuf]) -> Result<()> {
+    if let Some(conflict) = other.iter().find(|p| root.starts_with(p) || p.starts_with(root)) {
+        anyhow::bail!(
+            "sandbox root {} overlaps conflicting root {}",
+            root.display(),
+            conflict.display()
+        );
+    }
+    Ok(())
+}
+
 fn canonicalize_root(path: &Path) -> Result<PathBuf> {
-    std::fs::canonicalize(path)
-        .with_context(|| format!("failed to canonicalize sandbox root: {}", path.display()))
+    let root = std::fs::canonicalize(path)
+        .with_context(|| format!("failed to canonicalize sandbox root: {}", path.display()))?;
+    anyhow::ensure!(
+        root.is_dir(),
+        "sandbox root must be a directory: {}",
+        root.display()
+    );
+    Ok(root)
+}
+
+fn writable_root(path: &Path) -> Result<PathBuf> {
+    let root = canonicalize_root(path)?;
+    anyhow::ensure!(
+        root != Path::new("/"),
+        "refusing to grant writes to the filesystem root"
+    );
+    if let Some(home) = std::env::home_dir()
+        && let Ok(home) = home.canonicalize()
+    {
+        anyhow::ensure!(
+            !home.starts_with(&root),
+            "refusing to grant writes in or above $HOME"
+        );
+    }
+    Ok(root)
 }
 
 /// Test support for the live tests, which reach `sandbox-exec` through
@@ -668,19 +602,11 @@ mod tests {
         // `.git` is deliberately not created: the exclusion must still bind.
         let policy = Policy::new(dir.path()).unwrap().exclude_git();
         let rendered = policy.render();
-        assert!(rendered.contains("(allow file-write*\n  (require-all"));
-        assert!(
-            rendered.contains(r#"(require-not (literal (param "WRITABLE_ROOT_0_EXCLUDED_0")))"#)
-        );
-        assert!(
-            rendered.contains(r#"(require-not (subpath (param "WRITABLE_ROOT_0_EXCLUDED_0")))"#)
-        );
-        assert!(
-            rendered.contains(
-                r#"(deny file-write* (literal (param "WRITABLE_ROOT_0_EXCLUDED_0")) (subpath (param "WRITABLE_ROOT_0_EXCLUDED_0")))"#
-            )
-        );
-        // The read allow for the same root carries no guard.
+        let write = rendered.rfind("(allow file-write*").unwrap();
+        let deny = rendered
+            .find(r#"(deny file-write* (subpath (param "WRITABLE_ROOT_0_EXCLUDED_0")))"#)
+            .unwrap();
+        assert!(deny > write);
         assert!(rendered.contains(r#"(allow file-read* (subpath (param "WRITABLE_ROOT_0")))"#));
 
         // Lexical fallback: the binding names <root>/.git before it exists.
@@ -696,141 +622,150 @@ mod tests {
     #[test]
     fn render_denies_terminal_devices() {
         let dir = tempfile::tempdir().unwrap();
-        let rendered = Policy::new(dir.path()).unwrap().render();
+        let rendered = Policy::workspace(dir.path()).unwrap().render();
         assert!(rendered.contains(
             r#"(deny file-read-data file-write-data file-ioctl (regex #"^/dev/ttys[0-9]+$"))"#
         ));
-        assert!(rendered.contains(r#"(deny file-read-data file-write-data (literal "/dev/tty"))"#));
+        assert!(
+            rendered.contains(
+                r#"(deny file-read-data file-write-data file-ioctl (literal "/dev/tty"))"#
+            )
+        );
         assert!(
             rendered.contains(r#"(deny file-read* file-write* file-ioctl (literal "/dev/ptmx"))"#)
         );
-        // The socket denies carry both the policy's temp dir (the environment's TMPDIR,
-        // canonicalized like every root) and the fixed /tmp one.
-        let socket = std::fs::canonicalize(std::env::temp_dir())
-            .unwrap()
-            .join(".screen");
-        assert!(
-            rendered.contains(&format!(r#"(deny file-write* (subpath "{}"))"#, socket.display())),
-            "socket deny missing for {}",
-            socket.display()
-        );
+        assert!(rendered.contains(r"^/(private/)?tmp/(\.screen|tmux-[0-9]+)(/|$)"));
+        assert!(rendered.contains(r#"(deny file-write* (subpath (param "SCREEN_DIR")))"#));
     }
 
-    /// A read-only root gets a read allow and no write rule of its own.
-    #[apply(skip_unless_live!)]
     #[test]
-    fn read_only_root_emits_read_allow_only() {
-        let writable = tempfile::tempdir().unwrap();
-        let home = PathBuf::from(std::env::var_os("HOME").unwrap());
-        let readable = tempfile::tempdir_in(&home).unwrap();
-        let rendered = Policy::new(writable.path())
+    fn paths_never_become_profile_source() {
+        let dir = tempfile::Builder::new()
+            .prefix("odd \"(x)\\\n=")
+            .tempdir()
+            .unwrap();
+        let path = dir.path().canonicalize().unwrap();
+        let policy = Policy::new(&path)
             .unwrap()
-            .add_read_only_root(readable.path())
+            .add_scratch_root(&path)
             .unwrap()
-            .render();
-        assert!(rendered.contains(r#"(allow file-read* (subpath (param "READABLE_ROOT_0")))"#));
-        assert!(!rendered.contains(r#"file-write* (subpath (param "READABLE_ROOT_0")"#));
+            .exclude("a\"(b)")
+            .unwrap();
+        let profile = policy.render();
+        assert!(!profile.contains("odd "));
+        assert!(!profile.contains("a\"(b)"));
+        let expected = format!("-DSCREEN_DIR={}", path.join(".screen").display());
+        let command = policy.command("sh");
+        assert!(command.get_args().any(|arg| arg == OsStr::new(&expected)));
     }
 
-    /// Plan mode runs under [`Policy::read_only`]: every granted root but the
-    /// temp directory demotes to a read rule, and the temp root alone keeps a
-    /// write rule.
-    #[apply(skip_unless_live!)]
     #[test]
-    fn read_only_keeps_only_the_temp_scratch() {
-        // A workspace outside the scratch tree, as in `read_only_root_denies_writes`:
-        // `tempdir()` would land inside `$TMPDIR`, which is the one root this policy
-        // keeps writable.
-        let home = PathBuf::from(std::env::var_os("HOME").unwrap());
-        let root = tempfile::tempdir_in(&home).unwrap();
-        // No `.git` exclusion, so the write rule renders in its plain form;
-        // the demotion is what is under test, not the exclusion guards.
-        let base = Policy::new(root.path()).unwrap();
-        assert!(
-            base.render()
-                .contains(r#"(allow file-write* (subpath (param "WRITABLE_ROOT_0")))"#)
-        );
-
+    fn explicit_roots_in_scratch_get_final_write_denies() {
+        let repo = tempfile::tempdir().unwrap();
+        let readonly = tempfile::tempdir().unwrap();
+        let base = Policy::workspace(repo.path())
+            .unwrap()
+            .add_read_only_root(readonly.path())
+            .unwrap();
         let plan = base.read_only();
-        // The former workspace root is now named as a read-only root instead,
-        // and exactly one write rule survives in the whole profile: scratch.
-        let rendered = plan.render();
-        assert!(
-            rendered.contains(r#"(allow file-read* (subpath (param "READABLE_ROOT_0")))"#),
-            "the workspace stays readable: {rendered}"
-        );
+        assert_eq!(plan, plan.clone().read_only());
+        assert_eq!(plan.writable_roots(), [] as [PathBuf; 0]);
         assert_eq!(
-            rendered
-                .matches("(allow file-write* (subpath (param \"WRITABLE_ROOT_")
-                .count(),
-            1,
-            "one generated write grant, the scratch root alone (the vendored layers \
-             add /dev/fd and the temp trees, which are theirs): {rendered}"
+            plan.scratch_roots().next(),
+            Some(std::env::temp_dir().canonicalize().unwrap().as_path())
         );
-        // The writable set is the granted temp directory, nothing else.
-        let writable = plan.writable_roots();
-        assert_eq!(writable.len(), 1, "exactly the scratch root: {writable:?}");
-        assert_eq!(writable[0], plan.temp.as_deref().expect("a granted temp root"));
-        assert!(
-            writable[0] != root.path(),
-            "the workspace is not writable: {writable:?}"
-        );
+        let profile = plan.render();
+        for i in 0..2 {
+            let name = format!(r#"(subpath (param "READABLE_ROOT_{i}"))"#);
+            assert!(profile.contains(&format!("(allow file-read* {name})")));
+            let deny = profile.find(&format!("(deny file-write* {name})")).unwrap();
+            assert!(deny > profile.rfind("(allow file-write*").unwrap());
+        }
+    }
+
+    #[test]
+    fn explicit_temp_is_demoted_in_either_grant_order() {
+        let repo = tempfile::tempdir().unwrap();
+        let temp = std::env::temp_dir().canonicalize().unwrap();
+        for base in [
+            Policy::workspace(&temp).unwrap(),
+            Policy::workspace(repo.path())
+                .unwrap()
+                .add_writable_root(&temp)
+                .unwrap(),
+            Policy::new(repo.path())
+                .unwrap()
+                .read_only()
+                .add_read_only_root(&temp)
+                .unwrap()
+                .add_scratch_root(&temp)
+                .unwrap(),
+        ] {
+            let plan = base.read_only();
+            assert_eq!(plan.writable_roots(), [] as [PathBuf; 0]);
+            assert!(plan.read_only.contains(&temp));
+            assert!(!plan.scratch_roots().any(|path| path == temp));
+        }
     }
 
     #[apply(skip_unless_live!)]
     #[test]
-    fn read_only_denies_the_repo_but_not_the_scratch() {
-        // The workspace must live *outside* the scratch tree: `tempfile::
-        // tempdir()` creates under `$TMPDIR`, which this policy keeps
-        // writable, so a write there would rightly succeed. Under `$HOME`,
-        // as `read_only_root_denies_writes` arranges it.
-        let home = PathBuf::from(std::env::var_os("HOME").unwrap());
-        let root = tempfile::tempdir_in(&home).unwrap();
-        let policy = Policy::new(root.path()).unwrap().read_only();
+    fn read_only_beats_shared_scratch_grants() {
+        for parent in [std::env::temp_dir(), "/tmp".into(), "/var/tmp".into()] {
+            let scratch = tempfile::tempdir_in(&parent).unwrap();
+            let project = tempfile::tempdir_in(scratch.path()).unwrap();
+            let data = project.path().join("data");
+            std::fs::write(&data, "original").unwrap();
+            let alias = scratch.path().join("alias");
+            std::os::unix::fs::symlink(project.path(), &alias).unwrap();
+            let workspace = Policy::workspace(project.path()).unwrap();
+            let other = tempfile::tempdir().unwrap();
+            let extra = Policy::workspace(other.path())
+                .unwrap()
+                .add_read_only_root(&alias)
+                .unwrap();
+            for policy in [workspace.read_only(), extra] {
+                let out = policy
+                    .bash(r#"cat "$1/data" && printf ok > "$2""#)
+                    .arg(project.path())
+                    .arg(scratch.path().join("ok"))
+                    .output()
+                    .unwrap();
+                assert!(
+                    out.status.success(),
+                    "{parent:?}: {}",
+                    String::from_utf8_lossy(&out.stderr)
+                );
+                assert_eq!(out.stdout, b"original");
+                for script in [
+                    r#"echo changed > "$1/data""#,
+                    r#"touch "$1/new""#,
+                    r#"rm "$1/data""#,
+                ] {
+                    let out = policy.bash(script).arg(&alias).output().unwrap();
+                    assert!(!out.status.success(), "{parent:?}: {script}");
+                    assert!(
+                        String::from_utf8_lossy(&out.stderr).contains("Operation not permitted")
+                    );
+                }
+                assert_eq!(std::fs::read_to_string(&data).unwrap(), "original");
+            }
+        }
+    }
 
-        let denied = policy
-            .command("/bin/sh")
-            .arg("-c")
-            .arg(format!("echo x > {}", root.path().join("x").display()))
+    #[apply(skip_unless_live!)]
+    #[test]
+    fn temp_as_workspace_is_read_only_in_plan_mode() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let policy = Policy::workspace(std::env::temp_dir()).unwrap().read_only();
+        let out = policy
+            .bash(r#"echo changed > "$1""#)
+            .arg(file.path())
             .output()
             .unwrap();
-        assert!(!denied.status.success(), "the workspace must not take writes");
-        assert!(
-            String::from_utf8_lossy(&denied.stderr).contains("Operation not permitted"),
-            "stderr: {}",
-            String::from_utf8_lossy(&denied.stderr)
-        );
-
-        // The granted scratch, and the system tree the platform defaults
-        // cover, both take writes.
-        let scratch = policy.temp.as_ref().unwrap().join("tart_plan_mode_probe");
-        let allowed = policy
-            .command("/bin/sh")
-            .arg("-c")
-            .arg(format!("echo x > {}", scratch.display()))
-            .output()
-            .unwrap();
-        assert!(
-            allowed.status.success(),
-            "the scratch root must take writes: {}",
-            String::from_utf8_lossy(&allowed.stderr)
-        );
-        let system = policy
-            .command("/bin/sh")
-            .arg("-c")
-            .arg("echo x > /tmp/tart_plan_mode_probe")
-            .output()
-            .unwrap();
-        assert!(
-            system.status.success(),
-            "/tmp must take writes: {}",
-            String::from_utf8_lossy(&system.stderr)
-        );
-        let _ = policy
-            .command("/bin/sh")
-            .arg("-c")
-            .arg("rm -f /tmp/tart_plan_mode_probe")
-            .output();
+        assert!(!out.status.success());
+        assert!(String::from_utf8_lossy(&out.stderr).contains("Operation not permitted"));
+        assert_eq!(file.as_file().metadata().unwrap().len(), 0);
     }
 
     /// Roots are canonicalized, so a symlinked root grants the real path.
@@ -848,24 +783,23 @@ mod tests {
         assert!(cmd.get_args().any(|arg| arg == binding.as_os_str()));
     }
 
-    /// Duplicate roots collapse, including the auto-added temp root.
     #[test]
-    fn duplicate_roots_and_temp_dir_deduplicate() {
+    fn custom_policies_only_grant_explicit_scratch() {
         let dir = tempfile::tempdir().unwrap();
-        let policy = Policy::new(dir.path())
+        let root = dir.path().canonicalize().unwrap();
+        let policy = Policy::new(dir.path()).unwrap().add_writable_root(&root).unwrap();
+        assert_eq!(policy.writable_roots(), std::slice::from_ref(&root));
+        assert_eq!(policy.scratch_roots().count(), 0);
+        assert!(!policy.render().contains("WRITABLE_ROOT_1"));
+        assert!(!policy.command("sh").get_envs().any(|(k, _)| k == "TMPDIR"));
+        let scratch = tempfile::tempdir().unwrap();
+        let policy = policy
+            .add_scratch_root(scratch.path())
             .unwrap()
-            .add_writable_root(dir.path())
+            .add_scratch_root(scratch.path())
             .unwrap();
-        // The scratch root plus the temp root, nothing more.
-        assert_eq!(policy.writable_roots().len(), 2);
-        assert!(!policy.render().contains("WRITABLE_ROOT_2"));
-
-        let temp = Policy::new(std::env::temp_dir()).unwrap();
-        assert_eq!(temp.writable_roots().len(), 1);
-        assert_eq!(
-            temp.writable_roots()[0],
-            std::fs::canonicalize(std::env::temp_dir()).unwrap()
-        );
+        assert_eq!(policy.scratch_roots().count(), 1);
+        assert_eq!(policy.read_only().scratch_roots().count(), 1);
     }
 
     /// Roots that do not exist are rejected at construction, naming the path.
@@ -927,6 +861,8 @@ mod tests {
         let files = [
             ".env",
             "prod.env",
+            "staging.EnV.local",
+            "server.KEY",
             ".envrc",
             "id_rsa",
             "id_ed25519_sk",
@@ -943,52 +879,26 @@ mod tests {
         targets.push(dir.path().join(".ssh/id_ed25519"));
         targets.push(dir.path().join("key-link"));
         for target in &targets {
-            for op in [
-                format!("cat {}", target.display()),
-                format!("echo x >> {}", target.display()),
-            ] {
-                let out = policy.command("/bin/sh").arg("-c").arg(&op).output().unwrap();
-                assert!(
-                    !out.status.success(),
-                    "the sandbox must deny `{op}`: {}",
-                    String::from_utf8_lossy(&out.stderr)
-                );
+            for op in [r#"cat "$1""#, r#"echo x >> "$1""#] {
+                let out = policy.bash(op).arg(target).output().unwrap();
+                assert!(!out.status.success(), "unexpected access to {target:?} via {op}");
             }
         }
 
-        // Case-twiddled requests resolve to the lowercase on-disk names on a
-        // case-insensitive volume, so the lowercase-only deny must still
-        // fire; on a case-sensitive volume the miss itself fails. A
-        // directory named like a secret denies its contents with it.
         std::fs::create_dir_all(dir.path().join("dev.env")).unwrap();
         std::fs::write(dir.path().join("dev.env/token"), "secret\n").unwrap();
         for extra in ["dev.env/token", ".ENV"] {
-            let op = format!("cat {}", dir.path().join(extra).display());
-            let out = policy.command("/bin/sh").arg("-c").arg(&op).output().unwrap();
-            assert!(
-                !out.status.success(),
-                "the sandbox must deny `{op}`: {}",
-                String::from_utf8_lossy(&out.stderr)
-            );
-        }
-
-        // Listing the .ssh directory, and merely probing its existence, are
-        // denied along with reading its files.
-        for probe in [
-            format!("/bin/ls {}", dir.path().join(".ssh").display()),
-            format!("test -e {}", dir.path().join(".ssh").display()),
-        ] {
             let out = policy
-                .command("/bin/sh")
-                .arg("-c")
-                .arg(probe.clone())
+                .command("/bin/cat")
+                .arg(dir.path().join(extra))
                 .output()
                 .unwrap();
-            assert!(
-                !out.status.success(),
-                "the sandbox must deny `{probe}`: {}",
-                String::from_utf8_lossy(&out.stderr)
-            );
+            assert!(!out.status.success(), "unexpected access to {extra}");
+        }
+
+        for probe in [r#"/bin/ls "$1""#, r#"test -e "$1""#] {
+            let out = policy.bash(probe).arg(dir.path().join(".ssh")).output().unwrap();
+            assert!(!out.status.success(), "unexpected access to .ssh via {probe}");
         }
     }
 
@@ -1042,20 +952,14 @@ mod tests {
         for leaf in ["com.apple.metalfe", "com.apple.metal", "com.apple.gpuarchiver"] {
             // Creating the probe directory also exercises the grant's
             // coverage of the leaves the frontend would create itself.
-            let probe = PathBuf::from(cache_root).join(leaf).join("tart-gpu-cache-probe");
-            let op = format!(
-                "mkdir -p {} && echo ok > {}",
-                probe.display(),
-                probe.join("pcm").display()
-            );
-            let out = gpu.command("/bin/sh").arg("-c").arg(&op).output().unwrap();
-            assert!(
-                out.status.success(),
-                "gpu must allow `{op}`: {}",
-                String::from_utf8_lossy(&out.stderr)
-            );
+            let probe = PathBuf::from(cache_root)
+                .join(leaf)
+                .join(dir.path().file_name().unwrap());
+            let op = r#"mkdir -p "$1" && echo ok > "$1/pcm""#;
+            let out = gpu.bash(op).arg(&probe).output().unwrap();
+            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
             std::fs::remove_dir_all(&probe).unwrap();
-            let out = plain.command("/bin/sh").arg("-c").arg(&op).output().unwrap();
+            let out = plain.bash(op).arg(&probe).output().unwrap();
             assert!(!out.status.success(), "the default policy must deny `{op}`");
         }
     }
@@ -1068,15 +972,7 @@ mod tests {
             if gpu {
                 policy = policy.allow_gpu();
             }
-            let compiled = policy.compile();
-            let mut cmd = Command::new(SANDBOX_EXEC);
-            cmd.arg("-p").arg(&compiled.text);
-            for (name, value) in &compiled.params {
-                let mut arg = OsString::from(format!("-D{name}="));
-                arg.push(value);
-                cmd.arg(arg);
-            }
-            let out = cmd.arg("--").arg("/usr/bin/true").output().unwrap();
+            let out = policy.command("/usr/bin/true").output().unwrap();
             let stderr = String::from_utf8_lossy(&out.stderr);
             assert!(
                 out.status.success() || stderr.contains("sandbox_apply"),
@@ -1157,32 +1053,40 @@ sys.exit(0 if event else 1)";
             .allow_gpu()
             .render();
         let last = |needle: &str| rendered.rfind(needle).expect(needle);
-        let tty_deny = r#"(deny file-read-data file-write-data (literal "/dev/tty"))"#;
-        assert!(last(r#"(subpath "/tmp")"#) < last(tty_deny));
-        assert!(last(r#"(subpath "/private/var/tmp")"#) < last("(deny file-write*"));
+        let tty_deny = r#"(deny file-read-data file-write-data file-ioctl (literal "/dev/tty"))"#;
+        assert!(last("(allow file-write*") < last(tty_deny));
         assert!(last("AGXDeviceUserClient") < last(tty_deny));
         assert!(rendered.ends_with(SECRETS), "secrets stay the final section");
     }
 
-    /// Every rendered profile carries the uv, gitignore, and homebrew grants
-    /// from `sbpl/extras.sbpl`, and none of the excluded paths.
     #[test]
-    fn every_profile_carries_the_uv_brew_and_gitignore_grants() {
+    fn home_grants_are_bound_to_one_user() {
         let dir = tempfile::tempdir().unwrap();
-        let rendered = Policy::new(dir.path()).unwrap().render();
-
-        assert!(
-            rendered.contains(r#"regex #"^/Users/[^/]+/\.local/share/uv(/|$)""#),
-            "uv installs stay executable: {rendered}"
-        );
-        assert!(
-            rendered.contains(r#"regex #"^/Users/[^/]+/\.cache/uv(/|$)""#),
-            "the uv cache stays readable: {rendered}"
-        );
-        assert!(
-            rendered.contains(r#"regex #"^/Users/[^/]+/\.config/git/ignore$""#),
-            "only the global gitignore becomes readable: {rendered}"
-        );
+        let policy = Policy::new(dir.path()).unwrap();
+        let rendered = policy.render();
+        assert!(!rendered.contains("/Users/[^/]+"));
+        if let Some(home) = std::env::home_dir().and_then(|p| p.canonicalize().ok())
+            && home.parent() == Some(Path::new("/Users"))
+        {
+            let expected = format!("-DHOME={}", home.display());
+            assert!(
+                policy
+                    .command("sh")
+                    .get_args()
+                    .any(|arg| arg == OsStr::new(&expected))
+            );
+            for subpath in [
+                ".local/share/uv",
+                ".cache/uv",
+                ".cargo",
+                ".rustup",
+                ".config/git/ignore",
+            ] {
+                assert!(
+                    rendered.contains(&format!(r#"(string-append (param "HOME") "/{subpath}")"#))
+                );
+            }
+        }
         assert!(rendered.contains(r#"(subpath "/opt/homebrew/bin")"#));
         assert!(rendered.contains(r#"(subpath "/opt/homebrew/Cellar")"#));
         for excluded in ["etc", "var", "share", "Caskroom", "Library", "Taps"] {
@@ -1205,8 +1109,9 @@ sys.exit(0 if event else 1)";
         for (path, needle) in [
             ("", "empty"),
             ("/", "absolute"),
-            ("../elsewhere", "escapes"),
-            ("a/../../x", "escapes"),
+            ("../elsewhere", "parent component"),
+            ("a/../../x", "parent component"),
+            ("a/../x", "parent component"),
             (".", "writable root itself"),
         ] {
             let err = policy().exclude(path).unwrap_err().to_string();
@@ -1333,21 +1238,13 @@ sys.exit(0 if event else 1)";
         assert_eq!(cmd.get_program(), OsStr::new("/usr/bin/sandbox-exec"));
         let args: Vec<&OsStr> = cmd.get_args().collect();
         assert_eq!(args[0], OsStr::new("-p"));
-        assert_eq!(args[1], OsStr::new(policy.render().as_str()));
-        // One binding per param, in compile order: each root followed by its
-        // exclusions.
-        let bindings: Vec<&OsStr> = args
-            .iter()
-            .copied()
-            .filter(|arg| arg.to_string_lossy().starts_with("-D"))
-            .collect();
-        assert_eq!(bindings.len(), 2 * policy.writable_roots().len());
-        assert!(bindings[0].to_string_lossy().starts_with("-DWRITABLE_ROOT_0="));
-        assert!(
-            bindings[1]
-                .to_string_lossy()
-                .starts_with("-DWRITABLE_ROOT_0_EXCLUDED_0=")
-        );
+        let profile = policy.render();
+        assert_eq!(args[1], OsStr::new(&profile));
+        for arg in &args[2..args.len() - 2] {
+            let binding = arg.to_string_lossy();
+            let (name, _) = binding.strip_prefix("-D").unwrap().split_once('=').unwrap();
+            assert!(profile.contains(&format!(r#"(param "{name}")"#)));
+        }
         assert_eq!(args[args.len() - 2], OsStr::new("--"));
         assert_eq!(args[args.len() - 1], OsStr::new("sh"));
     }
@@ -1356,7 +1253,7 @@ sys.exit(0 if event else 1)";
     #[test]
     fn command_clears_the_environment() {
         let dir = tempfile::tempdir().unwrap();
-        let policy = Policy::new(dir.path()).unwrap();
+        let policy = Policy::workspace(dir.path()).unwrap();
         let cmd = policy.command("sh");
         let vars: Vec<(&OsStr, &OsStr)> = cmd
             .get_envs()
@@ -1365,7 +1262,7 @@ sys.exit(0 if event else 1)";
         let home = std::env::var_os("HOME").filter(|home| !home.is_empty());
         assert_eq!(
             vars.len(),
-            3 + usize::from(home.is_some()) + 3 * usize::from(policy.temp.is_some()),
+            6 + usize::from(home.is_some()),
             "TMPDIR, MPLCONFIGDIR, and CLANG_MODULE_CACHE_PATH ride along with the temp root"
         );
         assert!(vars.contains(&(OsStr::new("PATH"), sandboxed_path().as_os_str())));
@@ -1374,7 +1271,7 @@ sys.exit(0 if event else 1)";
         if let Some(home) = &home {
             assert!(vars.contains(&(OsStr::new("HOME"), home.as_os_str())));
         }
-        if let Some(temp) = &policy.temp {
+        if let Some(temp) = policy.scratch_roots().next() {
             assert!(vars.contains(&(OsStr::new("TMPDIR"), temp.as_os_str())));
             assert!(
                 vars.contains(&(OsStr::new("MPLCONFIGDIR"), temp.join("matplotlib").as_os_str()))
@@ -1415,48 +1312,73 @@ sys.exit(0 if event else 1)";
         assert_eq!(&args[separator + 1..], &["sh", "-c", "echo hi"]);
     }
 
-    /// Writing inside the granted root succeeds. Paths in these live tests
-    /// contain no spaces, so sh string interpolation is safe.
-    #[apply(skip_unless_live!)]
     #[test]
-    fn write_inside_writable_root_succeeds() {
+    fn bash_arguments_follow_the_script_and_argv_zero() {
         let dir = tempfile::tempdir().unwrap();
-        let policy = Policy::new(dir.path()).unwrap();
-        let file = dir.path().join("file");
-        let out = policy
-            .command("/bin/sh")
-            .arg("-c")
-            .arg(format!("echo hi > {}", file.display()))
-            .output()
-            .unwrap();
-        assert!(
-            out.status.success(),
-            "stderr: {}",
-            String::from_utf8_lossy(&out.stderr)
+        let policy = Policy::workspace(dir.path()).unwrap();
+        let mut cmd = policy.bash("-script");
+        cmd.args(["-x", "a b", ""]);
+        assert_eq!(
+            cmd.get_current_dir(),
+            Some(dir.path().canonicalize().unwrap().as_path())
         );
-        assert_eq!(std::fs::read_to_string(&file).unwrap(), "hi\n");
+        let args: Vec<_> = cmd.get_args().skip_while(|&arg| arg != "--").collect();
+        assert_eq!(
+            args,
+            [
+                "--",
+                "/bin/bash",
+                "--noprofile",
+                "--norc",
+                "-c",
+                "--",
+                "-script",
+                "/bin/bash",
+                "-x",
+                "a b",
+                ""
+            ]
+        );
     }
 
-    /// Writing outside every granted root is denied by the sandbox.
+    #[apply(skip_unless_live!)]
+    #[test]
+    fn bash_passes_data_literally_in_the_workspace() {
+        let dir = tempfile::Builder::new()
+            .prefix("project ' \" (v1) ")
+            .tempdir()
+            .unwrap();
+        let policy = Policy::workspace(dir.path()).unwrap();
+        let file = "-file with 'quotes' and spaces";
+        let data = "a\nb $(echo expanded) \"' * ;";
+        let out = policy
+            .bash(r#"printf '%s' "$1" > "$2" && cat < "$2""#)
+            .args([data, file])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(out.stdout, data.as_bytes());
+        assert_eq!(std::fs::read_to_string(dir.path().join(file)).unwrap(), data);
+    }
+
+    #[apply(skip_unless_live!)]
     #[test]
     fn write_outside_granted_roots_is_denied() {
         let dir = tempfile::tempdir().unwrap();
         let policy = Policy::new(dir.path()).unwrap();
-        let home = PathBuf::from(std::env::var_os("HOME").unwrap());
-        let target = home.join(format!(".tart-sandbox-deny-{}", std::process::id()));
-        let out = policy
-            .command("/bin/sh")
-            .arg("-c")
-            .arg(format!("echo x > {}", target.display()))
-            .output()
-            .unwrap();
-        let _ = std::fs::remove_file(&target);
-        assert!(!out.status.success());
-        assert!(
-            String::from_utf8_lossy(&out.stderr).contains("Operation not permitted"),
-            "stderr: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
+        for parent in [
+            std::env::temp_dir(),
+            "/tmp".into(),
+            "/var/tmp".into(),
+            std::env::home_dir().unwrap(),
+        ] {
+            let sibling = tempfile::tempdir_in(parent).unwrap();
+            let target = sibling.path().join("probe");
+            let out = policy.bash(r#"echo x > "$1""#).arg(&target).output().unwrap();
+            assert!(!out.status.success(), "unexpected write to {target:?}");
+            assert!(String::from_utf8_lossy(&out.stderr).contains("Operation not permitted"));
+            assert!(!target.exists());
+        }
     }
 
     /// The no-access policy cannot even read the working directory: chat's
@@ -1483,38 +1405,43 @@ sys.exit(0 if event else 1)";
     #[apply(skip_unless_live!)]
     #[test]
     fn excluded_git_is_read_only_but_readable() {
-        let home = PathBuf::from(std::env::var_os("HOME").unwrap());
-        let dir = tempfile::tempdir_in(&home).unwrap();
-        std::fs::create_dir_all(dir.path().join(".git")).unwrap();
-        let head = dir.path().join(".git/HEAD");
-        std::fs::write(&head, "ref: refs/heads/main\n").unwrap();
-        let policy = Policy::new(dir.path()).unwrap().exclude_git();
+        let dir = tempfile::tempdir().unwrap();
+        let policy = Policy::workspace(dir.path()).unwrap();
+        for path in [".git", "nested/.git", "other/.GiT"] {
+            let git = dir.path().join(path);
+            std::fs::create_dir_all(&git).unwrap();
+            let head = git.join("HEAD");
+            std::fs::write(&head, "ref: refs/heads/main\n").unwrap();
+            let read = policy.command("/bin/cat").arg(&head).output().unwrap();
+            assert!(read.status.success(), "{}", String::from_utf8_lossy(&read.stderr));
+            assert_eq!(read.stdout, b"ref: refs/heads/main\n");
+            let write = policy
+                .bash(r#"echo x > "$1""#)
+                .arg(git.join("config"))
+                .output()
+                .unwrap();
+            assert!(!write.status.success(), "{path}");
+            assert!(String::from_utf8_lossy(&write.stderr).contains("Operation not permitted"));
+        }
+    }
 
-        let read = policy
-            .command("/bin/sh")
-            .arg("-c")
-            .arg(format!("cat {}", head.display()))
-            .output()
+    #[apply(skip_unless_live!)]
+    #[test]
+    fn exclusion_protects_a_missing_file_through_a_link_to_other_scratch() {
+        let project = tempfile::tempdir().unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(elsewhere.path(), project.path().join("linked")).unwrap();
+        let policy = Policy::workspace(project.path())
+            .unwrap()
+            .exclude("./linked//protected")
             .unwrap();
-        assert!(
-            read.status.success(),
-            "stderr: {}",
-            String::from_utf8_lossy(&read.stderr)
-        );
-        assert_eq!(String::from_utf8_lossy(&read.stdout), "ref: refs/heads/main\n");
-
-        let write = policy
-            .command("/bin/sh")
-            .arg("-c")
-            .arg(format!("echo x > {}", dir.path().join(".git/config").display()))
-            .output()
-            .unwrap();
-        assert!(!write.status.success());
-        assert!(
-            String::from_utf8_lossy(&write.stderr).contains("Operation not permitted"),
-            "stderr: {}",
-            String::from_utf8_lossy(&write.stderr)
-        );
+        let target = elsewhere.path().join("protected");
+        for policy in [policy.clone(), policy.read_only()] {
+            let write = policy.bash(r#"echo x > "$1""#).arg(&target).output().unwrap();
+            assert!(!write.status.success());
+            assert!(String::from_utf8_lossy(&write.stderr).contains("Operation not permitted"));
+            assert!(!target.exists());
+        }
     }
 
     /// Live: reaches `sandbox-exec` and `git`, so it only passes outside a nested
@@ -1563,13 +1490,9 @@ sys.exit(0 if event else 1)";
             );
         }
 
-        let policy = Policy::new(repo.path()).unwrap().exclude_git();
-
-        // The sandboxed child must run inside the granted root: it inherits
-        // this process's working directory otherwise, which no grant covers.
+        let policy = Policy::workspace(repo.path()).unwrap();
         let read = policy
             .command("git")
-            .current_dir(repo.path())
             .args(["log", "--oneline", "-1"])
             .output()
             .unwrap();
@@ -1584,12 +1507,7 @@ sys.exit(0 if event else 1)";
             String::from_utf8_lossy(&read.stdout)
         );
 
-        let write = policy
-            .command("git")
-            .current_dir(repo.path())
-            .args(["branch", "denied"])
-            .output()
-            .unwrap();
+        let write = policy.command("git").args(["branch", "denied"]).output().unwrap();
         assert!(!write.status.success());
         assert!(
             String::from_utf8_lossy(&write.stderr).contains("Operation not permitted"),
@@ -1615,9 +1533,8 @@ sys.exit(0 if event else 1)";
             .unwrap();
 
         let denied = policy
-            .command("/bin/sh")
-            .arg("-c")
-            .arg(format!("echo x > {}", readonly.path().join("x").display()))
+            .bash(r#"echo x > "$1""#)
+            .arg(readonly.path().join("x"))
             .output()
             .unwrap();
         assert!(!denied.status.success());
@@ -1627,12 +1544,7 @@ sys.exit(0 if event else 1)";
             String::from_utf8_lossy(&denied.stderr)
         );
 
-        let read = policy
-            .command("/bin/sh")
-            .arg("-c")
-            .arg(format!("cat {}", data.display()))
-            .output()
-            .unwrap();
+        let read = policy.command("/bin/cat").arg(&data).output().unwrap();
         assert!(
             read.status.success(),
             "stderr: {}",
@@ -1641,9 +1553,8 @@ sys.exit(0 if event else 1)";
         assert_eq!(String::from_utf8_lossy(&read.stdout), "contents\n");
 
         let allowed = policy
-            .command("/bin/sh")
-            .arg("-c")
-            .arg(format!("echo x > {}", writable.path().join("x").display()))
+            .bash(r#"echo x > "$1""#)
+            .arg(writable.path().join("x"))
             .output()
             .unwrap();
         assert!(
@@ -1694,12 +1605,7 @@ sys.exit(0 if event else 1)";
         }
         let policy = Policy::new(std::env::temp_dir()).unwrap();
 
-        let list = policy
-            .command("/bin/sh")
-            .arg("-c")
-            .arg(format!("ls {}", cargo.display()))
-            .output()
-            .unwrap();
+        let list = policy.command("/bin/ls").arg(&cargo).output().unwrap();
         assert!(
             list.status.success(),
             "stderr: {}",
@@ -1708,12 +1614,7 @@ sys.exit(0 if event else 1)";
 
         let config = cargo.join("config.toml");
         if config.is_file() {
-            let read = policy
-                .command("/bin/sh")
-                .arg("-c")
-                .arg(format!("cat {}", config.display()))
-                .output()
-                .unwrap();
+            let read = policy.command("/bin/cat").arg(&config).output().unwrap();
             assert!(
                 read.status.success(),
                 "stderr: {}",
@@ -1726,12 +1627,7 @@ sys.exit(0 if event else 1)";
             if !credentials.is_file() {
                 continue;
             }
-            let denied = policy
-                .command("/bin/sh")
-                .arg("-c")
-                .arg(format!("cat {}", credentials.display()))
-                .output()
-                .unwrap();
+            let denied = policy.command("/bin/cat").arg(&credentials).output().unwrap();
             assert!(!denied.status.success());
             assert!(
                 String::from_utf8_lossy(&denied.stderr).contains("Operation not permitted"),
@@ -1873,7 +1769,7 @@ sys.exit(0 if event else 1)";
             if !present {
                 continue;
             }
-            let out = policy.command("/bin/sh").arg("-c").arg(cmd).output().unwrap();
+            let out = policy.bash(cmd).output().unwrap();
             assert!(
                 !out.status.success()
                     && String::from_utf8_lossy(&out.stderr).contains("Operation not permitted"),

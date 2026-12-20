@@ -1,0 +1,5 @@
+(deny pseudo-tty)
+(deny file-read-data file-write-data file-ioctl (regex #"^/dev/ttys[0-9]+$"))
+(deny file-read-data file-write-data file-ioctl (literal "/dev/tty"))
+(deny file-read* file-write* file-ioctl (literal "/dev/ptmx"))
+(deny file-write* (regex #"^/(private/)?tmp/(\.screen|tmux-[0-9]+)(/|$)"))

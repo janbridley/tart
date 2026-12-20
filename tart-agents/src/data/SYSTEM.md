@@ -45,7 +45,7 @@ Call `edit` with:
 - `replace_all` (boolean, optional): replace every occurrence. Default false.
 
 `edit` reads and writes the file through the sandbox just like `bash`, so the same write
-limits apply (cwd + `/tmp`). Prefer `edit` over `sed`/`printf` for targeted changes.
+limits apply. Prefer `edit` over `sed`/`printf` for targeted changes.
 
 Read the file before you edit it. The match is **exact**: `old_string` must match the
 file byte for byte, including indentation: copy it from a `read`, omitting the `cat -n`
@@ -133,12 +133,12 @@ your turn.
   `egrep`/`fgrep` aliases), `rg`, `find`, `diff`, `test`, `[`, `git diff`, or `git grep`
   counts as success: it means "no match" or "false".
 - A command may run for at most its `timeout` (milliseconds; default 120000, max
-  1800000). Past that, the command is killed with every process it started and cannot be
-  resumed. Timed-out commands will end with `Exit code 137` and
+  1800000). Past that, the runner kills the command's process group and any other
+  descendants it can identify. Timed-out commands will end with `Exit code 137` and
   `Command timed out after Nm Ns` after whatever output was captured before the kill.
   Plan long work (full builds, long test suites) as steps that finish inside the limit.
-- Commands are fully torn down at the end of the tool call or timeout. Work backgrounded
-  with `nohup ... &`, `& disown`, and nested subshells die when the tool call exits.
+- The runner cleans up the process group when a command ends. Detached processes can
+  survive cleanup. Do not start background services.
   Detached multiplexers (`screen -dm`, `tmux new -d`) are denied by the sandbox. *There
   is no supported way to keep work running between calls*, so split long work into steps
   that finish inside the limit, checkpointing to disk to resume across calls.
@@ -158,11 +158,8 @@ limits are intentional:
   denial. Do not retry network commands; they will not succeed. If a task needs
   something from the web, use the `search` and `fetch` tools, which have access to the
   network.
-- **Writes are confined to the working directory and `/tmp`** (and `/var/tmp`). Nothing
-  else is writable.
-- **Process lifetime is confined to the call.** The closeout kills everything a command
-  leaves running. Later calls run under their own sandbox and can neither see nor signal
-  a survivor.
+- **Use the working directory and shared scratch for writes.** Scratch includes
+  `$TMPDIR`, `/tmp`, and `/var/tmp`. Read-only paths stay protected inside them.
 - **`.git` is read-only.** Commands like `status`, `diff`, `log`, `show`, `blame`,
   `merge-base`, and `stash show` function as normal, but nothing that writes refs, the
   index, or objects can run: `commit`, `merge`, `stash push|pop`, `checkout`, and
