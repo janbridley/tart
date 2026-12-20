@@ -1,47 +1,90 @@
-//! Run commands inside the macOS Seatbelt sandbox.
+//! Yet Another Process Sandbox for running cli tools through macOS Seatbelt.
 //!
-//! Use [`Policy::workspace`] for a project. [`Policy::command`] passes arguments
-//! directly to a program. [`Policy::bash`] runs a script and makes subsequent
-//! arguments available as `"$1"`, `"$2"`, or `"$@"`.
+//! # Sandbox policies
+//!
+//! A [`Policy`] describes the files and system resources a command and its children can
+//! can use. `yaps` applies the policy to each command via `/usr/bin/sandbox-exec`, with
+//! the calling processing keeping its permissions.
+//!
+//! # Run a program
+//!
+//! Use [`workspace`](Policy::workspace) to run a program in a project directory, with
+//! write access to the project and the shared temporary directories.
+//! Files and directories named `.git` stay read-only by default.
+//!
+//! Call [`command`](Policy::command) with the program name and pass each
+//! argument separately. For example, list the files in the current directory.
 //!
 //! ```no_run
 //! use yaps::Policy;
 //! # fn main() -> anyhow::Result<()> {
 //! let policy = Policy::workspace(".")?;
-//! let out = policy.command("git").args(["status", "--short"]).output()?;
-//! assert!(out.status.success());
-//!
-//! let name = "release notes (draft).txt";
-//! let out = policy.bash(r#"printf '%s\n' "$1" > "$2""#)
-//!     .args(["hello!", name]).output()?;
-//! assert!(out.status.success());
+//! let output = policy.command("ls").arg("-A").output()?;
+//! assert!(output.status.success());
 //! # Ok(())
 //! # }
 //! ```
 //!
-//! Both builders return [`std::process::Command`]. The script is code. Pass
-//! variable data separately and quote its expansion in the script. Only give
-//! trusted callers control over the command builder, including the environment,
-//! inherited file descriptors and working directory.
+//! Both [`command`](Policy::command) and [`bash`](Policy::bash) return a [`Command`].
+//! Check the exit status to find out whether the program ran successfully.
 //!
-//! - The profile denies network access apart from the platform syslog socket.
-//! - Commands start with a minimal `PATH`, `HOME`, scratch paths for temporary
-//!   files and compiler caches, and Git's global and system configuration disabled.
-//! - [`Policy::workspace`] shares `/tmp`, `/var/tmp` and `TMPDIR` with other sessions.
-//!   Explicit read-only roots and exclusions take precedence over those grants.
-//! - Standard input is [`Stdio::null`](std::process::Stdio::null) by default, and the
-//!   policy denies reads and writes on `/dev/tty` and the `/dev/ttys*` devices,
-//!   and on `/dev/ptmx`, so a detached multiplexer cannot daemonize.
-//! - The caller manages timeouts, cancellation and process group cleanup.
-//!   Detached processes can survive.
-//! - Homebrew under `/opt/homebrew` is readable and executable, minus `etc`,
-//!   `var`, `Caskroom`, `share`, and the brew runtime itself (`Library`, `Taps`),
-//!   so `brew` commands fail outright (see `sbpl/extras.sbpl`). Binaries outside
-//!   that prefix stay unexecutable: [`Policy::add_read_only_root`] grants
-//!   reads, not `file-map-executable`.
-//! - The GPU stays inaccessible unless [`Policy::allow_gpu`] opts in.
-//! - The final deny rules match specific secret names and extensions. Files
-//!   with other names in a readable directory can still contain sensitive data.
+//! ## Bash scripts
+//!
+//! Use [`bash`](Policy::bash) for a pipeline or redirection. Pass the names with
+//! [`args`](std::process::Command::args) and quote `"$@"` to keep each name intact.
+//! [`read_only`](Policy::read_only) protects the project while leaving scratch space
+//! available.
+//!
+//! ```no_run
+//! use yaps::Policy;
+//! # fn main() -> anyhow::Result<()> {
+//! let policy = Policy::workspace(".")?.read_only();
+//! let output = policy
+//!     .bash(r#"printf '%s\n' "$@" | sort"#)
+//!     .args(["red fox", "blue jay"])
+//!     .output()?;
+//!
+//! assert!(output.status.success());
+//! // Names are now in sorted order.
+//! assert_eq!(output.stdout, b"blue jay\nred fox\n");
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! # Custom policies
+//!
+//! Use [`new`](Policy::new) to grant writes to one directory, adding other directories
+//! explicitly. For example, give a tool a temporary output directory and read-only
+//! access to the source tree. This example uses [`tempfile`] to clean up the output
+//! directory when it goes out of scope:
+//!
+//! ```
+//! use yaps::Policy;
+//! # fn main() -> anyhow::Result<()> {
+//! let build = tempfile::tempdir()?;
+//! let policy = Policy::new(build.path())?
+//!     .add_read_only_root("src")?
+//!     .exclude("archive")?;
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! The tool can write to the output directory except under `archive`. Call
+//! [`add_scratch_root`](Policy::add_scratch_root) if it also needs a
+//! temporary directory that stays writable after [`read_only`](Policy::read_only).
+//!
+//! See [`Policy`] for the system files, tools, and device permissions that accompany
+//! these directory grants.
+//!
+//! # Platform requirements
+//!
+//! `yaps` requires macOS and `/usr/bin/sandbox-exec`. macOS typically refuses nested
+//! sandboxes, so ensure the the calling process is not already sandboxed.
+//! Apple has [deprecated the interface for custom sandbox profiles], but the interface
+//! is still widely used so it's likely fine.
+//!
+//! [`tempfile`]: https://docs.rs/tempfile/latest/tempfile/fn.tempdir.html
+//! [deprecated the interface for custom sandbox profiles]: https://developer.apple.com/forums/thread/777509
 
 #![cfg(target_os = "macos")]
 #![warn(missing_docs)]
@@ -98,11 +141,65 @@ const GPU: &str = include_str!("sbpl/gpu.sbpl");
 // The secret denies, appended last to ensure they are not overwritten.
 const SECRETS: &str = include_str!("sbpl/secrets.sbpl");
 
-/// A macOS Seatbelt sandbox profile under which commands can be run.
+/// Set the permissions for a command and its child processes.
 ///
-/// [`Policy::workspace`] sets the working directory and protects Git metadata.
-/// [`Policy::new`] grants one directory. Add scratch directories, Git protection
-/// and other grants explicitly when building a custom policy.
+/// Start with [`workspace`](Self::workspace) for a project, [`new`](Self::new)
+/// for one writable directory, or [`no_access`](Self::no_access) to build a
+/// policy one grant at a time. Chain method calls to configure the policy.
+///
+/// # Directory access
+///
+/// Each root is an existing directory. `yaps` resolves symbolic links when
+/// you add the root. [`read_only`](Self::read_only) changes the permissions
+/// of the roots you have already added.
+///
+/// | Root | Initial access | After `read_only` |
+/// | --- | --- | --- |
+/// | [Writable](Self::add_writable_root) | Read and write | Read |
+/// | [Read-only](Self::add_read_only_root) | Read | Read |
+/// | [Scratch](Self::add_scratch_root) | Read and write | Read and write |
+///
+/// A read-only directory stays protected even inside a scratch directory.
+/// Use [`exclude`](Self::exclude) to protect a path inside a writable root.
+/// These rules apply to the sandboxed process. Files the caller opens and
+/// passes to the child can give it additional access.
+///
+/// # System access
+///
+/// Granting a directory also enables access to system programs, libraries,
+/// and selected developer tools. A directory grant alone does not grant
+/// permission to map executable code.
+///
+/// * Under `/opt/homebrew`, the profile allows binaries and libraries in
+///   `bin`, `opt`, `Cellar`, `lib`, and `Frameworks`. It leaves out the
+///   Homebrew runtime, so `brew` itself cannot run by default.
+/// * For home directories directly under `/Users`, the profile allows
+///   access to the user's Cargo, rustup, and uv installations, the uv
+///   cache, and `~/.config/git/ignore`.
+///
+/// The profile denies access to selected credential paths such as `.ssh` and
+/// `.env` even under granted roots. These checks use file names. Keep other
+/// sensitive data outside the directories you grant.
+///
+/// The policy blocks network access except for the local syslog socket.
+/// It denies access to `/dev/tty`, numbered `/dev/ttys*` terminals, and
+/// `/dev/ptmx`. Call [`allow_gpu`](Self::allow_gpu) to enable Metal compute.
+///
+/// # Example
+///
+/// Keep one policy for editing and derive another for inspecting the same project:
+///
+/// ```
+/// use yaps::Policy;
+/// # fn main() -> anyhow::Result<()> {
+/// let edit = Policy::workspace(".")?.exclude("fixtures")?;
+/// let inspect = edit.clone().read_only();
+///
+/// assert_eq!(edit.writable_roots().len(), 1);
+/// assert!(inspect.writable_roots().is_empty());
+/// # Ok(())
+/// # }
+/// ```
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Policy {
     /// Paths that are *writable* in the sandboxed environment.
@@ -113,6 +210,7 @@ pub struct Policy {
     cwd: Option<PathBuf>,
     scratch: Vec<PathBuf>,
     /// Whether the GPU grants from `sbpl/gpu.sbpl` (Metal compute) render.
+    ///
     /// Kernel-reachable surface, so opt-in via [`Policy::allow_gpu`].
     gpu: bool,
 }
@@ -137,8 +235,30 @@ impl CompiledPolicy {
 }
 
 impl Policy {
-    /// Run in `root`, protect Git metadata and
-    /// share the system temporary directories across calls and sessions.
+    /// Create a policy for working in a project.
+    ///
+    /// Commands start in `root` and can read and write files there.
+    /// The policy calls [`exclude_git`](Self::exclude_git) and shares
+    /// the caller's [temporary directory](std::env::temp_dir) (`$TMPDIR`),
+    /// `/tmp`, and `/var/tmp` with other processes. Call [`new`](Self::new)
+    /// to choose your own scratch directories.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use yaps::Policy;
+    /// # fn main() -> anyhow::Result<()> {
+    /// let policy = Policy::workspace(".")?;
+    /// let mut git = policy.command("git");
+    /// git.args(["status", "--short"]);
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `root` or any scratch directory fails the checks
+    /// in [`new`](Self::new), or if `TMPDIR` is relative.
     #[inline]
     pub fn workspace<P: AsRef<Path>>(root: P) -> Result<Self> {
         let mut policy = Self::new(root)?.exclude_git();
@@ -151,22 +271,89 @@ impl Policy {
             .add_scratch_root("/var/tmp")
     }
 
-    /// Grant writes to one existing directory without shared scratch.
-    /// Writable roots cannot cover the filesystem root or home directory.
+    /// Create a policy with one writable directory.
+    ///
+    /// Commands inherit the caller's working directory. Use
+    /// [`current_dir`](std::process::Command::current_dir) to change it.
+    /// Add [scratch space](Self::add_scratch_root) and
+    /// [Git protection](Self::exclude_git) explicitly as needed.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use yaps::Policy;
+    /// # fn main() -> anyhow::Result<()> {
+    /// let policy = Policy::new(".")?;
+    /// assert!(policy.scratch_roots().next().is_none());
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `root` cannot be resolved to an existing directory,
+    /// is the filesystem root, or is the user's home directory or one of its
+    /// ancestors.
     #[inline]
     pub fn new<P: AsRef<Path>>(root: P) -> Result<Self> {
         Self::no_access().add_writable_root(root)
     }
 
-    /// Grant scratch space in both normal and read-only mode. The first scratch
-    /// directory outside the read-only roots supplies `TMPDIR` and cache paths.
+    /// Grant read and write access to a scratch directory.
+    ///
+    /// Scratch space stays writable after [`read_only`](Self::read_only).
+    /// Read-only roots and [exclusions](Self::exclude) take precedence
+    /// where they overlap scratch space. The first directory returned by
+    /// [`scratch_roots`](Self::scratch_roots) supplies `TMPDIR` and the
+    /// cache paths for Clang and Matplotlib.
+    ///
+    /// The caller manages the directory's lifetime. Keep it alive until the
+    /// command finishes.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use yaps::Policy;
+    /// # fn main() -> anyhow::Result<()> {
+    /// let scratch = tempfile::tempdir()?;
+    /// let policy = Policy::new(".")?
+    ///     .add_scratch_root(scratch.path())?
+    ///     .read_only();
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `root` fails the checks in [`new`](Self::new).
     #[inline]
     pub fn add_scratch_root<P: AsRef<Path>>(mut self, root: P) -> Result<Self> {
         push_unique(&mut self.scratch, writable_root(root.as_ref())?);
         Ok(self)
     }
 
-    /// Grant writes to another directory disjoint from explicit read-only roots.
+    /// Grant read and write access to another directory.
+    ///
+    /// [`read_only`](Self::read_only) protects this directory along with the
+    /// other writable roots.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use yaps::Policy;
+    /// # fn main() -> anyhow::Result<()> {
+    /// let output = tempfile::tempdir()?;
+    /// let policy = Policy::new(".")?.add_writable_root(output.path())?;
+    /// assert_eq!(policy.writable_roots().len(), 2);
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `root` fails the checks in [`new`](Self::new)
+    /// or overlaps a read-only root. Overlap includes either directory
+    /// containing the other.
     #[inline]
     pub fn add_writable_root<P: AsRef<Path>>(mut self, root: P) -> Result<Self> {
         let root = writable_root(root.as_ref())?;
@@ -175,8 +362,26 @@ impl Policy {
         Ok(self)
     }
 
-    /// Grant reads and deny writes, including within shared scratch directories.
-    /// Explicit read-only and writable roots must be disjoint.
+    /// Grant read access to a directory and deny writes to it.
+    ///
+    /// You can protect a directory inside a [scratch root](Self::add_scratch_root).
+    /// To protect part of a writable project, use [`exclude`](Self::exclude).
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use yaps::Policy;
+    /// # fn main() -> anyhow::Result<()> {
+    /// let build = tempfile::tempdir()?;
+    /// let policy = Policy::new(build.path())?.add_read_only_root("src")?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `root` cannot be resolved to an existing directory
+    /// or overlaps a [writable root](Self::add_writable_root).
     #[inline]
     pub fn add_read_only_root<P: AsRef<Path>>(mut self, root: P) -> Result<Self> {
         let root = canonicalize_root(root.as_ref())?;
@@ -185,11 +390,29 @@ impl Policy {
         Ok(self)
     }
 
-    /// Keep a relative subpath read-only inside every writable root.
+    /// Deny writes to a relative path under every root.
+    ///
+    /// For example, excluding `src/generated` protects that directory and
+    /// its contents under each root, including roots you add later. The
+    /// path may be a file or directory and need not exist yet. When building
+    /// a command, `yaps` protects both the given path and the target of any
+    /// symbolic links it can resolve.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use yaps::Policy;
+    /// # fn main() -> anyhow::Result<()> {
+    /// let policy = Policy::new(".")?.exclude("src/generated")?;
+    /// assert!(policy.exclude("../settings").is_err());
+    /// # Ok(())
+    /// # }
+    /// ```
     ///
     /// # Errors
     ///
-    /// Reject empty and absolute paths and any parent component.
+    /// Returns an error if `path` is empty, absolute, contains a `..`
+    /// component, or refers to the root itself (for example, `.`).
     #[inline]
     pub fn exclude<P: AsRef<Path>>(mut self, path: P) -> Result<Self> {
         use std::path::Component;
@@ -214,9 +437,23 @@ impl Policy {
         Ok(self)
     }
 
-    /// Protect every explicitly granted directory against writes.
+    /// Make all current writable roots read-only.
     ///
-    /// Scratch remains writable outside the protected paths.
+    /// [Scratch directories](Self::add_scratch_root) remain writable outside
+    /// the protected paths. You can still grant write access to a disjoint
+    /// directory with [`add_writable_root`](Self::add_writable_root).
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use yaps::Policy;
+    /// # fn main() -> anyhow::Result<()> {
+    /// let policy = Policy::workspace(".")?.read_only();
+    /// assert!(policy.writable_roots().is_empty());
+    /// assert!(policy.scratch_roots().next().is_some());
+    /// # Ok(())
+    /// # }
+    /// ```
     #[must_use]
     #[inline]
     pub fn read_only(mut self) -> Self {
@@ -224,7 +461,24 @@ impl Policy {
         self
     }
 
-    /// A policy granting nothing.
+    /// Create a policy with no grants.
+    ///
+    /// The empty policy denies even program execution. Add at least one
+    /// directory to enable the [system access](Self#system-access) needed
+    /// to run a command.
+    ///
+    /// # Example
+    ///
+    /// Grant read access to the current directory without adding any writable
+    /// or scratch roots.
+    ///
+    /// ```
+    /// use yaps::Policy;
+    /// # fn main() -> anyhow::Result<()> {
+    /// let policy = Policy::no_access().add_read_only_root(".")?;
+    /// # Ok(())
+    /// # }
+    /// ```
     #[must_use]
     #[inline]
     pub const fn no_access() -> Self {
@@ -238,7 +492,21 @@ impl Policy {
         }
     }
 
-    /// Keep `.git` read-only at every depth, including in nested repositories.
+    /// Protect Git metadata from writes.
+    ///
+    /// This protects `.git` files and directories at every depth, including
+    /// nested repositories, with case-insensitive matching.
+    /// [`workspace`](Self::workspace) already enables this protection.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use yaps::Policy;
+    /// # fn main() -> anyhow::Result<()> {
+    /// let policy = Policy::new(".")?.exclude_git();
+    /// # Ok(())
+    /// # }
+    /// ```
     #[must_use]
     #[inline]
     pub fn exclude_git(mut self) -> Self {
@@ -246,7 +514,21 @@ impl Policy {
         self
     }
 
-    /// Grant GPU access for Metal compute.
+    /// Enable GPU access for Metal compute on Apple silicon.
+    ///
+    /// This grants access to the GPU driver, the Metal compiler service, and
+    /// the compiler's cache directories. The cache grants allow writes even
+    /// when the project is [read-only](Self::read_only).
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use yaps::Policy;
+    /// # fn main() -> anyhow::Result<()> {
+    /// let policy = Policy::workspace(".")?.allow_gpu();
+    /// # Ok(())
+    /// # }
+    /// ```
     #[must_use]
     #[inline]
     pub const fn allow_gpu(mut self) -> Self {
@@ -254,25 +536,79 @@ impl Policy {
         self
     }
 
-    /// Flip [`Policy::allow_gpu`]'s grants, returning the new state.
+    /// Toggle [GPU access](Self::allow_gpu) and return the new setting.
+    ///
+    /// Returns `true` when enabled. The change applies to commands you build
+    /// after this call.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use yaps::Policy;
+    /// # fn main() -> anyhow::Result<()> {
+    /// let mut policy = Policy::new(".")?;
+    /// assert!(policy.toggle_gpu());
+    /// assert!(!policy.toggle_gpu());
+    /// # Ok(())
+    /// # }
+    /// ```
     #[inline]
     pub const fn toggle_gpu(&mut self) -> bool {
         self.gpu = !self.gpu;
         self.gpu
     }
 
-    /// The complete SBPL profile text, exactly as passed to `sandbox-exec -p`.
+    /// Return the Seatbelt profile in Sandbox Profile Language (SBPL).
     ///
-    /// Granted paths appear only as `(param "NAME")` references; their values travel
-    /// separately as `-DNAME=value` argv elements (see [`Policy::command`]).
+    /// This is the text passed to `sandbox-exec -p`. The profile refers to
+    /// granted paths by parameter name. [`command`](Self::command) passes
+    /// their values separately as `-DNAME=value` arguments.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use yaps::Policy;
+    /// # fn main() -> anyhow::Result<()> {
+    /// let policy = Policy::new(".")?;
+    /// let profile = policy.render();
+    /// assert!(profile.contains(r#"(param "WRITABLE_ROOT_0")"#));
+    /// # Ok(())
+    /// # }
+    /// ```
     #[must_use]
     #[inline]
     pub fn render(&self) -> String {
         self.compile().text
     }
 
-    /// Run a Bash script. Each subsequent [`Command::arg`] supplies one
-    /// positional parameter starting at `$1`. Quote expansions such as `"$@"`.
+    /// Build a command that runs a Bash script.
+    ///
+    /// The command runs `/bin/bash` with `--noprofile` and `--norc`.
+    /// Bash interprets `script` as code. Pass variable data separately with
+    /// [`arg`](Command::arg) or [`args`](Command::args). The first argument
+    /// becomes `$1`, the second becomes `$2`, and `"$@"` expands to all of them.
+    ///
+    /// # Example
+    ///
+    /// Keep the redirection inside the script so Seatbelt checks the file
+    /// when Bash opens it.
+    ///
+    /// ```no_run
+    /// use yaps::Policy;
+    /// # fn main() -> anyhow::Result<()> {
+    /// let dir = tempfile::tempdir()?;
+    /// let policy = Policy::workspace(dir.path())?;
+    /// let output = policy
+    ///     .bash(r#"printf '%s\n' "$1" > "$2""#)
+    ///     .args(["Ready for review", "release notes.txt"])
+    ///     .output()?;
+    ///
+    /// assert!(output.status.success());
+    /// let text = std::fs::read_to_string(dir.path().join("release notes.txt"))?;
+    /// assert_eq!(text, "Ready for review\n");
+    /// # Ok(())
+    /// # }
+    /// ```
     #[must_use]
     #[inline]
     pub fn bash<S: AsRef<OsStr>>(&self, script: S) -> Command {
@@ -283,8 +619,45 @@ impl Policy {
         cmd
     }
 
-    /// Build a sandboxed command with a cleared environment and null stdin.
-    /// Use [`Command::arg`] to pass data literally to the program.
+    /// Build a sandboxed command for a program.
+    ///
+    /// Pass arguments literally with [`arg`](Command::arg) or
+    /// [`args`](Command::args). Use [`bash`](Self::bash) for shell syntax.
+    ///
+    /// The returned [`Command`] launches `/usr/bin/sandbox-exec`. Call
+    /// [`output`](Command::output), [`status`](Command::status), or
+    /// [`spawn`](Command::spawn) to run it. Check the exit status even when
+    /// these calls succeed. The launcher can start and then fail to apply the
+    /// policy or execute the program.
+    ///
+    /// # Environment
+    ///
+    /// Standard input defaults to [`Stdio::null`]. The command starts with a
+    /// fresh environment. `PATH` includes the system directories, with
+    /// `/opt/homebrew/bin` first and `$HOME/.cargo/bin` last when present.
+    /// The command keeps a nonempty `HOME` and disables Git's global and
+    /// system configuration. The first [scratch root](Self::scratch_roots)
+    /// supplies `TMPDIR`, `MPLCONFIGDIR`, and `CLANG_MODULE_CACHE_PATH`.
+    ///
+    /// Only trusted code should change the environment, working directory,
+    /// or inherited file descriptors. The caller manages timeouts and
+    /// cancellation. Detached processes can outlive the command.
+    ///
+    /// # Example
+    ///
+    /// Pass a wildcard as a literal argument to `printf`.
+    ///
+    /// ```no_run
+    /// use yaps::Policy;
+    /// # fn main() -> anyhow::Result<()> {
+    /// let policy = Policy::new(".")?;
+    /// let output = policy.command("printf").args(["%s", "*.rs"]).output()?;
+    ///
+    /// assert!(output.status.success());
+    /// assert_eq!(output.stdout, b"*.rs");
+    /// # Ok(())
+    /// # }
+    /// ```
     #[must_use]
     #[inline]
     pub fn command<S: AsRef<OsStr>>(&self, program: S) -> Command {
@@ -314,14 +687,47 @@ impl Policy {
         cmd
     }
 
-    /// Project write grants in grant order, separate from [`Self::scratch_roots`].
+    /// Return the writable project directories in the order you added them.
+    ///
+    /// Each canonical path appears once. See [`scratch_roots`](Self::scratch_roots)
+    /// for scratch directories. [Exclusions](Self::exclude) can protect paths
+    /// within a writable root.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use yaps::Policy;
+    /// # fn main() -> anyhow::Result<()> {
+    /// let policy = Policy::workspace(".")?;
+    /// assert_eq!(policy.writable_roots(), &[std::fs::canonicalize(".")?]);
+    /// # Ok(())
+    /// # }
+    /// ```
     #[must_use]
     #[inline]
     pub fn writable_roots(&self) -> &[PathBuf] {
         &self.writable
     }
 
-    /// Scratch roots in grant order, omitting those covered by read-only roots.
+    /// Iterate over the scratch directories in the order you added them.
+    ///
+    /// Each canonical path appears once. The iterator omits directories
+    /// at or below a read-only root. The first remaining directory supplies
+    /// `TMPDIR`. [Exclusions](Self::exclude) can still deny writes there,
+    /// so membership alone does not guarantee write access.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use yaps::Policy;
+    /// # fn main() -> anyhow::Result<()> {
+    /// let temp = std::env::temp_dir();
+    /// let policy = Policy::new(".")?.add_scratch_root(&temp)?;
+    /// let expected = temp.canonicalize()?;
+    /// assert_eq!(policy.scratch_roots().next(), Some(expected.as_path()));
+    /// # Ok(())
+    /// # }
+    /// ```
     #[inline]
     pub fn scratch_roots(&self) -> impl Iterator<Item = &Path> {
         self.scratch
@@ -462,7 +868,7 @@ fn writable_root(path: &Path) -> Result<PathBuf> {
 }
 
 /// Test support for the live tests, which reach `sandbox-exec` through
-/// [`Policy::command`](super::Policy::command).
+/// [`Policy::command`].
 ///
 /// macOS refuses to nest seatbelt sandboxes, so those tests fail with
 /// `sandbox-exec: sandbox_apply: Operation not permitted` whenever the suite
@@ -477,7 +883,7 @@ pub mod live {
     use std::sync::OnceLock;
 
     /// Whether this process can still apply a sandbox profile, probed once and
-    /// shared by every [`skip_unless_live!`] guard.
+    /// shared by every [`skip_unless_live!`](crate::skip_unless_live!) guard.
     ///
     /// The `Err` message is written for a model reading test output: it says
     /// the environment cannot run the test, not that the code is broken.

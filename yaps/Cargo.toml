@@ -7,6 +7,9 @@ description = "Yet Another Process Sandbox for macOS using Seatbelt"
 license = "Apache-2.0"
 repository = "https://github.com/janbridley/tart"
 
+[package.metadata.docs.rs]
+targets = ["aarch64-apple-darwin", "x86_64-apple-darwin"]
+
 [features]
 live-tests = []
 
