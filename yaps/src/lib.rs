@@ -2,9 +2,9 @@
 //!
 //! # Sandbox policies
 //!
-//! A [`Policy`] describes the files and system resources a command and its children can
-//! can use. `yaps` applies the policy to each command via `/usr/bin/sandbox-exec`, with
-//! the calling processing keeping its permissions.
+//! A [`Policy`] describes the files and system resources a command and its children
+//! can use. `yaps` applies the policy to each command via `/usr/bin/sandbox-exec`.
+//! The calling process keeps its permissions.
 //!
 //! # Run a program
 //!
@@ -27,6 +27,15 @@
 //!
 //! Both [`command`](Policy::command) and [`bash`](Policy::bash) return a [`Command`].
 //! Check the exit status to find out whether the program ran successfully.
+//!
+//! ## Rust tools
+//!
+//! To sandbox a Rust function, call it from a helper binary or a subcommand
+//! of your own program. Launch the trusted executable with [`command`](Policy::command)
+//! and pass the tool's input through arguments or standard input. The function
+//! runs in the child process without a shell. Use
+//! [`add_read_only_file`](Policy::add_read_only_file) if the policy does not
+//! already allow reading the executable.
 //!
 //! ## Bash scripts
 //!
@@ -73,8 +82,9 @@
 //! [`add_scratch_root`](Policy::add_scratch_root) if it also needs a
 //! temporary directory that stays writable after [`read_only`](Policy::read_only).
 //!
-//! See [`Policy`] for the system files, tools, and device permissions that accompany
-//! these directory grants.
+//! To share one file without sharing its directory, start with [`Policy::no_access`]
+//! and call [`add_read_only_file`](Policy::add_read_only_file). See [`Policy`] for
+//! the system files, tools, and device permissions that accompany these grants.
 //!
 //! # Platform requirements
 //!
@@ -161,13 +171,16 @@ const SECRETS: &str = include_str!("sbpl/secrets.sbpl");
 ///
 /// A read-only directory stays protected even inside a scratch directory.
 /// Use [`exclude`](Self::exclude) to protect a path inside a writable root.
+/// Use [`add_read_only_file`](Self::add_read_only_file) to grant access to
+/// one existing file without granting access to its siblings.
+///
 /// These rules apply to the sandboxed process. Files the caller opens and
 /// passes to the child can give it additional access.
 ///
 /// # System access
 ///
-/// Granting a directory also enables access to system programs, libraries,
-/// and selected developer tools. A directory grant alone does not grant
+/// Granting a file or directory also enables access to system programs, libraries,
+/// and selected developer tools. A path grant alone does not grant
 /// permission to map executable code.
 ///
 /// * Under `/opt/homebrew`, the profile allows binaries and libraries in
@@ -205,6 +218,7 @@ pub struct Policy {
     /// Paths that are *writable* in the sandboxed environment.
     writable: Vec<PathBuf>,
     read_only: Vec<PathBuf>,
+    read_only_files: Vec<PathBuf>,
     /// Subpaths (e.g. `.git`) that are kept read-only inside every writable root.
     excluded: Vec<PathBuf>,
     cwd: Option<PathBuf>,
@@ -229,8 +243,8 @@ impl CompiledPolicy {
         self.params.push(arg);
     }
 
-    fn rule(&mut self, action: &str, name: &str) {
-        let _ = writeln!(self.text, r#"({action} (subpath (param "{name}")))"#);
+    fn rule(&mut self, action: &str, filter: &str, name: &str) {
+        let _ = writeln!(self.text, r#"({action} ({filter} (param "{name}")))"#);
     }
 }
 
@@ -302,8 +316,8 @@ impl Policy {
     /// Grant read and write access to a scratch directory.
     ///
     /// Scratch space stays writable after [`read_only`](Self::read_only).
-    /// Read-only roots and [exclusions](Self::exclude) take precedence
-    /// where they overlap scratch space. The first directory returned by
+    /// Read-only files, read-only roots, and [exclusions](Self::exclude)
+    /// take precedence inside scratch space. The first directory returned by
     /// [`scratch_roots`](Self::scratch_roots) supplies `TMPDIR` and the
     /// cache paths for Clang and Matplotlib.
     ///
@@ -390,6 +404,41 @@ impl Policy {
         Ok(self)
     }
 
+    /// Grant read access to one file and deny writes to it.
+    ///
+    /// `yaps` resolves symbolic links when you add the file. The grant applies
+    /// to the resolved path, even inside a writable or scratch directory.
+    /// Other files in the directory keep their existing permissions.
+    /// The [credential restrictions](Self#system-access) still apply.
+    ///
+    /// # Example
+    ///
+    /// Let a command read the package manifest without sharing the source tree.
+    ///
+    /// ```no_run
+    /// use yaps::Policy;
+    /// # fn main() -> anyhow::Result<()> {
+    /// let policy = Policy::no_access().add_read_only_file("Cargo.toml")?;
+    /// let output = policy.command("/bin/cat").arg("Cargo.toml").output()?;
+    /// assert!(output.status.success());
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `path` cannot be resolved to an existing regular file.
+    #[inline]
+    pub fn add_read_only_file<P: AsRef<Path>>(mut self, path: P) -> Result<Self> {
+        let path = path.as_ref();
+        let file = path
+            .canonicalize()
+            .with_context(|| format!("failed to canonicalize sandbox file: {}", path.display()))?;
+        anyhow::ensure!(file.is_file(), "expected a regular file: {}", file.display());
+        push_unique(&mut self.read_only_files, file);
+        Ok(self)
+    }
+
     /// Deny writes to a relative path under every root.
     ///
     /// For example, excluding `src/generated` protects that directory and
@@ -463,8 +512,8 @@ impl Policy {
 
     /// Create a policy with no grants.
     ///
-    /// The empty policy denies even program execution. Add at least one
-    /// directory to enable the [system access](Self#system-access) needed
+    /// The empty policy denies even program execution. Grant access to a file
+    /// or directory to enable the [system access](Self#system-access) needed
     /// to run a command.
     ///
     /// # Example
@@ -485,6 +534,7 @@ impl Policy {
         Self {
             writable: Vec::new(),
             read_only: Vec::new(),
+            read_only_files: Vec::new(),
             excluded: Vec::new(),
             cwd: None,
             scratch: Vec::new(),
@@ -737,7 +787,11 @@ impl Policy {
     }
 
     fn compile(&self) -> CompiledPolicy {
-        if self.writable.is_empty() && self.read_only.is_empty() && self.scratch.is_empty() {
+        if self.writable.is_empty()
+            && self.read_only.is_empty()
+            && self.read_only_files.is_empty()
+            && self.scratch.is_empty()
+        {
             return CompiledPolicy {
                 text: format!("(version 1)\n(deny default)\n{SECRETS}"),
                 params: Vec::new(),
@@ -777,8 +831,8 @@ impl Policy {
             });
         for (root, name, writes) in grants.chain(reads) {
             profile.bind(&name, root);
-            profile.rule("allow file-read*", &name);
-            profile.rule(writes, &name);
+            profile.rule("allow file-read*", "subpath", &name);
+            profile.rule(writes, "subpath", &name);
             for (j, path) in self.resolve_exclusions(root).iter().enumerate() {
                 let excluded = format!("{name}_EXCLUDED_{j}");
                 profile.bind(&excluded, path);
@@ -786,8 +840,14 @@ impl Policy {
             }
         }
 
+        for (i, file) in self.read_only_files.iter().enumerate() {
+            let name = format!("READABLE_FILE_{i}");
+            profile.bind(&name, file);
+            profile.rule("allow file-read*", "literal", &name);
+            profile.rule("deny file-write*", "literal", &name);
+        }
         for name in protected {
-            profile.rule("deny file-write*", &name);
+            profile.rule("deny file-write*", "subpath", &name);
         }
         if self.excluded.iter().any(|path| path == Path::new(".git")) {
             profile.text.push_str(
@@ -797,7 +857,7 @@ impl Policy {
         }
         if let Some(temp) = self.scratch_roots().next() {
             profile.bind("SCREEN_DIR", &temp.join(".screen"));
-            profile.rule("deny file-write*", "SCREEN_DIR");
+            profile.rule("deny file-write*", "subpath", "SCREEN_DIR");
         }
         profile.text.push_str(include_str!("sbpl/terminal.sbpl"));
         profile.text.push_str(SECRETS);
@@ -1041,6 +1101,114 @@ mod tests {
         let expected = format!("-DSCREEN_DIR={}", path.join(".screen").display());
         let command = policy.command("sh");
         assert!(command.get_args().any(|arg| arg == OsStr::new(&expected)));
+    }
+
+    #[test]
+    fn read_only_file_requires_an_existing_regular_file() {
+        let dir = tempfile::tempdir().unwrap();
+        for path in [
+            dir.path().to_owned(),
+            dir.path().join("missing"),
+            "/dev/null".into(),
+        ] {
+            assert!(Policy::no_access().add_read_only_file(&path).is_err(), "{path:?}");
+        }
+    }
+
+    #[test]
+    fn read_only_file_binds_one_canonical_literal() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("odd \"(file)\n=");
+        std::fs::write(&file, "data").unwrap();
+        let alias = dir.path().join("alias");
+        std::os::unix::fs::symlink(&file, &alias).unwrap();
+        let policy = Policy::no_access()
+            .add_read_only_file(alias)
+            .unwrap()
+            .add_read_only_file(&file)
+            .unwrap();
+        assert_eq!(policy.writable_roots(), [] as [PathBuf; 0]);
+        assert!(policy.scratch_roots().next().is_none());
+        let profile = policy.compile();
+        assert!(!profile.text.contains("odd "));
+        assert!(
+            profile
+                .text
+                .contains(r#"(allow file-read* (literal (param "READABLE_FILE_0")))"#)
+        );
+        assert!(
+            profile
+                .text
+                .contains(r#"(deny file-write* (literal (param "READABLE_FILE_0")))"#)
+        );
+        assert!(!profile.text.contains("READABLE_FILE_1"));
+        let expected = format!("-DREADABLE_FILE_0={}", file.canonicalize().unwrap().display());
+        assert!(profile.params.contains(&OsString::from(expected)));
+    }
+
+    #[apply(skip_unless_live!)]
+    #[test]
+    fn read_only_file_grants_no_siblings_and_respects_secret_denies() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("Mail Cache");
+        let sibling = dir.path().join("Mail Cache-wal");
+        let secret = dir.path().join(".env");
+        for path in [&file, &sibling, &secret] {
+            std::fs::write(path, "data").unwrap();
+        }
+        let policy = Policy::no_access()
+            .add_read_only_file(&file)
+            .unwrap()
+            .add_read_only_file(&secret)
+            .unwrap();
+        let read = |path: &Path| policy.command("/bin/cat").arg(path).output().unwrap();
+        let output = read(&file);
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(output.stdout, b"data");
+        for path in [&sibling, &secret] {
+            let output = read(path);
+            assert!(!output.status.success(), "{path:?}");
+            assert!(String::from_utf8_lossy(&output.stderr).contains("Operation not permitted"));
+        }
+    }
+
+    #[apply(skip_unless_live!)]
+    #[test]
+    fn read_only_file_overrides_writable_and_scratch_roots() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("protected");
+        let other = dir.path().join("other");
+        std::fs::write(&file, "original").unwrap();
+        for policy in [
+            Policy::new(dir.path())
+                .unwrap()
+                .add_read_only_file(&file)
+                .unwrap(),
+            Policy::no_access()
+                .add_read_only_file(&file)
+                .unwrap()
+                .add_scratch_root(dir.path())
+                .unwrap(),
+        ] {
+            let copy = |from: &Path, to: &Path| {
+                policy.command("/bin/cp").arg(from).arg(to).output().unwrap()
+            };
+            let allowed = copy(&file, &other);
+            assert!(
+                allowed.status.success(),
+                "{}",
+                String::from_utf8_lossy(&allowed.stderr)
+            );
+            std::fs::write(&other, "changed").unwrap();
+            let denied = copy(&other, &file);
+            assert!(!denied.status.success());
+            assert!(String::from_utf8_lossy(&denied.stderr).contains("Operation not permitted"));
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), "original");
+        }
     }
 
     #[test]
