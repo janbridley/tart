@@ -307,7 +307,9 @@ impl Policy {
     ///
     /// Returns an error if `root` cannot be resolved to an existing directory,
     /// is the filesystem root, or is the user's home directory or one of its
-    /// ancestors.
+    /// ancestors. Writable grants also require the user's
+    /// [home directory](std::env::home_dir) to be an absolute path that
+    /// resolves to an existing directory.
     #[inline]
     pub fn new<P: AsRef<Path>>(root: P) -> Result<Self> {
         Self::no_access().add_writable_root(root)
@@ -398,7 +400,7 @@ impl Policy {
     /// or overlaps a [writable root](Self::add_writable_root).
     #[inline]
     pub fn add_read_only_root<P: AsRef<Path>>(mut self, root: P) -> Result<Self> {
-        let root = canonicalize_root(root.as_ref())?;
+        let root = canonicalize_dir(root.as_ref(), "sandbox root")?;
         check_overlap(&root, &self.writable)?;
         push_unique(&mut self.read_only, root);
         Ok(self)
@@ -899,32 +901,34 @@ fn check_overlap(root: &Path, other: &[PathBuf]) -> Result<()> {
     Ok(())
 }
 
-fn canonicalize_root(path: &Path) -> Result<PathBuf> {
-    let root = std::fs::canonicalize(path)
-        .with_context(|| format!("failed to canonicalize sandbox root: {}", path.display()))?;
-    anyhow::ensure!(
-        root.is_dir(),
-        "sandbox root must be a directory: {}",
-        root.display()
-    );
-    Ok(root)
+#[inline]
+fn canonicalize_dir(path: &Path, name: &str) -> Result<PathBuf> {
+    let dir = path
+        .canonicalize()
+        .with_context(|| format!("failed to canonicalize {name}: {}", path.display()))?;
+    anyhow::ensure!(dir.is_dir(), "{name} must be a directory: {}", dir.display());
+    Ok(dir)
 }
 
 fn writable_root(path: &Path) -> Result<PathBuf> {
-    let root = canonicalize_root(path)?;
+    let root = canonicalize_dir(path, "sandbox root")?;
     anyhow::ensure!(
         root != Path::new("/"),
         "refusing to grant writes to the filesystem root"
     );
-    if let Some(home) = std::env::home_dir()
-        && let Ok(home) = home.canonicalize()
-    {
-        anyhow::ensure!(
-            !home.starts_with(&root),
-            "refusing to grant writes in or above $HOME"
-        );
-    }
+    check_home(&root, std::env::home_dir().as_deref())?;
     Ok(root)
+}
+
+fn check_home(root: &Path, home: Option<&Path>) -> Result<()> {
+    let home = home.context("could not determine the user's home directory")?;
+    anyhow::ensure!(home.is_absolute(), "$HOME must be an absolute path");
+    let home = canonicalize_dir(home, "$HOME")?;
+    anyhow::ensure!(
+        !home.starts_with(root),
+        "refusing to grant writes in or above $HOME"
+    );
+    Ok(())
 }
 
 /// Test support for the live tests, which reach `sandbox-exec` through
@@ -1333,6 +1337,36 @@ mod tests {
         let binding = OsString::from(format!("-DWRITABLE_ROOT_0={}", canonical.display()));
         let cmd = policy.command("sh");
         assert!(cmd.get_args().any(|arg| arg == binding.as_os_str()));
+    }
+
+    #[test]
+    fn writable_roots_require_a_resolvable_home_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = tempfile::tempdir_in(dir.path()).unwrap();
+        let root = root.path().canonicalize().unwrap();
+        let missing = dir.path().join("missing");
+        let file = tempfile::NamedTempFile::new_in(dir.path()).unwrap();
+        for home in [
+            None,
+            Some(Path::new(".")),
+            Some(missing.as_path()),
+            Some(file.path()),
+        ] {
+            assert!(check_home(&root, home).is_err(), "{home:?}");
+        }
+    }
+
+    #[test]
+    fn writable_roots_protect_home_and_its_ancestors_through_symlinks() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir_in(dir.path()).unwrap();
+        let project = tempfile::tempdir_in(home.path()).unwrap();
+        let alias = dir.path().join("alias");
+        std::os::unix::fs::symlink(home.path(), &alias).unwrap();
+        for root in [dir.path(), home.path()] {
+            assert!(check_home(&root.canonicalize().unwrap(), Some(&alias)).is_err());
+        }
+        check_home(&project.path().canonicalize().unwrap(), Some(&alias)).unwrap();
     }
 
     #[test]
