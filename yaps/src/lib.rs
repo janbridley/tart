@@ -840,12 +840,12 @@ impl Policy {
             }
         }
 
-        for (i, file) in self.read_only_files.iter().enumerate() {
+        self.read_only_files.iter().enumerate().for_each(|(i, file)| {
             let name = format!("READABLE_FILE_{i}");
             profile.bind(&name, file);
             profile.rule("allow file-read*", "literal", &name);
             profile.rule("deny file-write*", "literal", &name);
-        }
+        });
         for name in protected {
             profile.rule("deny file-write*", "subpath", &name);
         }
