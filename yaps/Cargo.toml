@@ -1,0 +1,24 @@
+[package]
+name = "yaps"
+version = "0.1.0"
+edition = "2024"
+rust-version.workspace = true
+description = "Yet Another Process Sandbox for macOS using Seatbelt"
+license = "Apache-2.0"
+repository = "https://github.com/janbridley/tart"
+
+[package.metadata.docs.rs]
+targets = ["aarch64-apple-darwin", "x86_64-apple-darwin"]
+
+[features]
+live-tests = []
+
+[dependencies]
+anyhow.workspace = true
+
+[dev-dependencies]
+macro_rules_attribute.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true

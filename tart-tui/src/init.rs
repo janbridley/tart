@@ -16,24 +16,6 @@ use crate::settings;
 const REFUSAL: &str = "cd into a project directory, or pass --chat for a session \
                    with no filesystem access";
 
-/// Refuse the coding session when its writable root would cover the user's home dir.
-fn refuse_bare_root(dir: &Path) -> anyhow::Result<()> {
-    let canonical = std::fs::canonicalize(dir)
-        .with_context(|| format!("failed to resolve the working directory: {}", dir.display()))?;
-    if canonical == Path::new("/") {
-        anyhow::bail!("refusing to run at the filesystem root: {REFUSAL}");
-    }
-    // `home.starts_with(&canonical)` is containment: the working directory is
-    // home, or an ancestor of it.
-    if let Some(home) = std::env::home_dir()
-        && let Ok(home) = std::fs::canonicalize(&home)
-        && home.starts_with(&canonical)
-    {
-        anyhow::bail!("tart should not be run in or above $HOME: {REFUSAL}");
-    }
-    Ok(())
-}
-
 /// The session kind the command line selects.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Kind {
@@ -75,13 +57,11 @@ impl Kind {
         }
     }
 
-    /// The policy this kind of agent is built with. The coding root has already
-    /// been screened by `refuse_bare_root` by the time this runs; `gpu` opts
-    /// the coding sandbox into Metal compute.
     fn policy(self, cwd: &Path, gpu: bool) -> anyhow::Result<Policy> {
         match self {
             Self::Coding => {
-                let policy = Policy::new(cwd)?.exclude_git();
+                let policy =
+                    Policy::workspace(cwd).map_err(|err| anyhow::anyhow!("{err}. {REFUSAL}"))?;
                 Ok(if gpu { policy.allow_gpu() } else { policy })
             }
             Self::Chat => Ok(Policy::no_access()),
@@ -130,15 +110,13 @@ impl TryFrom<&cli::Cli> for Startup {
         // The coding grant root, fetched once and screened before anything else
         // loads, so a bare-cwd invocation reports its own error, not a config one.
         let cwd = std::env::current_dir()?;
-        if kind == Kind::Coding {
-            refuse_bare_root(&cwd)?;
-        }
+        let policy = kind.policy(&cwd, cli.gpu)?;
         let config = config::Config::load(&cli.agents)?;
         let agent_config = kind.agent(&config)?;
         let label = agent_config.to_string();
         let context_tokens = agent_config.context_tokens;
         let project = kind.project(&cwd);
-        let mut agent = agent_config.into_agent(kind.policy(&cwd, cli.gpu)?);
+        let mut agent = agent_config.into_agent(policy);
         agent.set_mode(kind.mode());
         // `--resume` reopens the project's newest session in place of a fresh one
         let (mut transcript, session) = if cli.resume {
@@ -249,7 +227,7 @@ mod tests {
 
     #[test]
     fn coding_refuses_roots_covering_home() {
-        let err = refuse_bare_root(Path::new("/")).unwrap_err().to_string();
+        let err = Policy::workspace(Path::new("/")).unwrap_err().to_string();
         assert!(err.contains("filesystem root"), "{err}");
 
         let Some(home) = std::env::home_dir() else {
@@ -257,7 +235,7 @@ mod tests {
         };
         let home = std::fs::canonicalize(&home).unwrap();
         for root in [home.as_path(), home.parent().expect("home has a parent")] {
-            let err = refuse_bare_root(root).unwrap_err().to_string();
+            let err = Policy::workspace(root).unwrap_err().to_string();
             assert!(err.contains("in or above $HOME"), "{root:?}: {err}");
         }
 
@@ -266,11 +244,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let link = dir.path().join("home-link");
         std::os::unix::fs::symlink(&home, &link).unwrap();
-        assert!(refuse_bare_root(&link).is_err());
+        assert!(Policy::workspace(&link).is_err());
         if Path::new("/Volumes").is_dir() {
-            refuse_bare_root(Path::new("/Volumes")).unwrap();
+            Policy::workspace(Path::new("/Volumes")).unwrap();
         }
-        refuse_bare_root(dir.path()).unwrap();
+        Policy::workspace(dir.path()).unwrap();
     }
 
     /// The bare command line stays the coding kind.

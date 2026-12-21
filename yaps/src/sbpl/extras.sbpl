@@ -1,0 +1,15 @@
+; tart policy extensions granted under every seatbelt.
+
+; Allow reads to libperl.dylib for so perl runs in the seatbelt.
+(allow file-read* file-test-existence file-map-executable (subpath "/System/Library/Perl"))
+
+; Homebrew on Apple Silicon
+; lib needs file-map-executable even though the platform defaults read it, or brew
+; binaries cannot load their dylibs. etc/ and var/ (service configs, databases, logs),
+; Caskroom, and share are deliberately excluded.
+(allow file-read* file-test-existence file-map-executable
+  (subpath "/opt/homebrew/bin")
+  (subpath "/opt/homebrew/opt")
+  (subpath "/opt/homebrew/Cellar")
+  (subpath "/opt/homebrew/lib")
+  (subpath "/opt/homebrew/Frameworks"))

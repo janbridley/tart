@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["tart-agents", "tart-tui"]
+members = ["tart-agents", "tart-tui", "yaps"]
 
 [workspace.package]
 rust-version = "1.100"
@@ -10,6 +10,7 @@ rust-version = "1.100"
 anyhow = "1.0.105"
 flate2 = "1.1.11"
 image = { version = "0.25.10", default-features = false }
+macro_rules_attribute = "0.2.3"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tempfile = "3.27.0"

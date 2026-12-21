@@ -2,9 +2,8 @@
 use std::collections::HashSet;
 use std::io::Read as _;
 use std::io::{self, Seek, Write as _};
-use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::os::unix::process::{CommandExt, ExitStatusExt as _};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::{Command, ExitStatus, Output, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -17,7 +16,7 @@ use crate::backends::{FunctionToolCall, Tool, ToolResult, tool};
 use nix::sys::signal::{Signal, kill, killpg};
 use nix::unistd::Pid;
 
-use crate::{Agent, AgentId, Agents, ChatMode, ImageAttachment, Progress, sandbox::Policy};
+use crate::{Agent, AgentId, Agents, ImageAttachment, Progress, sandbox::Policy};
 
 mod web;
 
@@ -87,7 +86,7 @@ pub(crate) fn bash() -> Tool {
                 "command": {"type": "string", "description": "The command to execute"},
                 "timeout": {
                     "type": "number",
-                    "description": "Optional timeout in milliseconds (max 600000)"
+                    "description": "Timeout in milliseconds (minimum 1000, default 120000, maximum 1800000)"
                 }
             },
             "required": ["command"]
@@ -298,10 +297,8 @@ pub(crate) fn execute<F: Fn(Progress)>(
 fn dispatch(call: &FunctionToolCall, tools: &Tooling<'_>) -> anyhow::Result<ToolOutput> {
     let name = call.name.as_str();
     let args = &call.arguments;
-    if tools.template.mode() == ChatMode::Chat
-        && matches!(name, "bash" | "read" | "edit" | "spawn_agent" | "check_agent")
-    {
-        anyhow::bail!("the {name} tool is not available in chat mode");
+    if let Some(mode) = tools.template.mode().restriction(name) {
+        anyhow::bail!("the {name} tool is not available in {mode} mode");
     }
     Ok(match name {
         "bash" => run_bash(&parse_bash(args)?, tools),
@@ -425,11 +422,18 @@ fn bash_byte_size(bytes: usize) -> String {
 }
 
 /// Frame command output, optionally saving oversized successes for later reads.
-fn command_text(text: &str, status: ExitStatus, one_is_success: bool, spill: bool) -> String {
+fn command_text(
+    text: &str,
+    status: ExitStatus,
+    one_is_success: bool,
+    spill: Option<&Policy>,
+) -> String {
     let success = status.success() || (one_is_success && status.code() == Some(1));
     if success {
-        if spill && text.len() > BASH_SUCCESS_CAP {
-            return spill_to_file(text)
+        if let Some(policy) = spill
+            && text.len() > BASH_SUCCESS_CAP
+        {
+            return spill_to_file(policy, text)
                 .map_or_else(|| bounded(text, BASH_FAILURE_CAP), |(pointer, _)| pointer);
         }
         return if text.is_empty() {
@@ -463,22 +467,8 @@ fn exit_line(status: ExitStatus) -> String {
 }
 
 /// Keep oversized tool output in a private file for later reads.
-pub(crate) fn spill_to_file(text: &str) -> Option<(String, PathBuf)> {
-    spill_to_dir(&std::env::temp_dir().join("tart"), text)
-}
-
-/// Save the full output in the given directory and return its preview and path.
-fn spill_to_dir(dir: &Path, text: &str) -> Option<(String, PathBuf)> {
-    // Keep the directory private and refuse a pre-existing symlink.
-    if dir.symlink_metadata().is_ok_and(|meta| meta.is_symlink()) {
-        return None;
-    }
-    std::fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(dir)
-        .ok()?;
-    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).ok()?;
+pub(crate) fn spill_to_file(policy: &Policy, text: &str) -> Option<(String, PathBuf)> {
+    let dir = policy.scratch_roots().next()?;
     let mut file = tempfile::Builder::new()
         .prefix("tart-output-")
         .suffix(".output")
@@ -779,8 +769,7 @@ fn traced<F: Fn(Progress)>(
 
 /// Run a sandboxed shell command with the turn’s cancellation token.
 fn run_bash(bash: &Bash, tools: &Tooling<'_>) -> ToolOutput {
-    let mut command = tools.policy.command("/bin/bash");
-    command.arg("-c").arg(&bash.command);
+    let mut command = tools.policy.bash(&bash.command);
     let WatchedRun { output, killed, note } =
         match run_watched(&mut command, Some(bash.timeout), tools.cancel) {
             Ok(run) => run,
@@ -794,7 +783,7 @@ fn run_bash(bash: &Bash, tools: &Tooling<'_>) -> ToolOutput {
         None => {
             let exempt = exit == Some(1) && exit_one_is_success(&bash.command);
             (
-                command_text(&text, output.status, exempt, true),
+                command_text(&text, output.status, exempt, Some(tools.policy)),
                 Some(text),
                 if exempt { Some(0) } else { exit },
             )
@@ -824,7 +813,7 @@ pub fn manual_command(command: &str, cancel: &CancelToken) -> String {
             let mut text = match landed_kill(killed, output.status) {
                 Some(KillReason::Cancelled) => cancel_text(&text),
                 // No deadline exists to outlive, so nothing else kills it.
-                _ => command_text(&text, output.status, false, false),
+                _ => command_text(&text, output.status, false, None),
             };
             if let Some(note) = note {
                 text.push_str(&note);
@@ -990,9 +979,12 @@ mod tests {
             .to_string()
     }
 
+    use crate::ChatMode;
     use crate::image::TEST_PNG;
-    use crate::sandbox::live::skip_unless_live;
+    use crate::sandbox::skip_unless_live;
     use macro_rules_attribute::apply;
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::path::Path;
     use std::time::Instant;
 
     /// A tool call for `name` carrying `arguments` as the provider sent them.
@@ -1072,7 +1064,11 @@ mod tests {
         assert_eq!(properties["timeout"]["type"], "number");
         assert_eq!(
             properties["timeout"]["description"],
-            "Optional timeout in milliseconds (max 600000)"
+            format!(
+                "Timeout in milliseconds (minimum 1000, default {}, maximum {})",
+                DEFAULT_BASH_TIMEOUT.as_millis(),
+                MAX_BASH_TIMEOUT.as_millis()
+            )
         );
     }
 
@@ -1114,7 +1110,7 @@ mod tests {
     /// The tool result for a finished command, with no exit-one exemption.
     fn framed(raw: i32, stdout: &str, stderr: &str) -> String {
         let output = output(raw, stdout, stderr);
-        command_text(&combined_output(&output), output.status, false, true)
+        command_text(&combined_output(&output), output.status, false, None)
     }
 
     #[test]
@@ -1144,12 +1140,12 @@ mod tests {
         // The exemption only forgives an exit of exactly 1.
         let forgiven = output(1 << 8, "", "");
         assert_eq!(
-            command_text("", forgiven.status, exit_one_is_success("grep x"), true),
+            command_text("", forgiven.status, exit_one_is_success("grep x"), None),
             "(Bash completed with no output)"
         );
         let failed = output(2 << 8, "", "");
         assert_eq!(
-            command_text("", failed.status, exit_one_is_success("grep x"), true),
+            command_text("", failed.status, exit_one_is_success("grep x"), None),
             "Exit code 2"
         );
     }
@@ -1157,7 +1153,9 @@ mod tests {
     #[test]
     fn an_oversized_success_spills_to_a_private_file() {
         let text = "x".repeat(BASH_SUCCESS_CAP + 1);
-        let framed = command_text(&text, ExitStatus::from_raw(0), false, true);
+        let scratch = tempfile::tempdir().unwrap();
+        let policy = Policy::no_access().add_scratch_root(scratch.path()).unwrap();
+        let framed = command_text(&text, ExitStatus::from_raw(0), false, Some(&policy));
         let lines: Vec<_> = framed.lines().collect();
         assert_eq!(lines[0], "<persisted-output>");
         let (size, saved) = lines[1].split_once(". Full output saved to: ").unwrap();
@@ -1173,29 +1171,25 @@ mod tests {
             ]
         );
         let path = Path::new(saved);
-        let temp = std::env::temp_dir();
-        assert_eq!(path.parent(), Some(temp.join("tart").as_path()));
-        assert!(
-            path.canonicalize()
-                .unwrap()
-                .starts_with(temp.canonicalize().unwrap())
+        assert_eq!(
+            path.parent(),
+            Some(scratch.path().canonicalize().unwrap().as_path())
         );
         assert_eq!(std::fs::read_to_string(path).unwrap(), text);
         assert_eq!(path.metadata().unwrap().permissions().mode() & 0o777, 0o600);
         std::fs::remove_file(path).unwrap();
-        assert_eq!(command_text(&text, ExitStatus::from_raw(0), false, false), text);
+        assert_eq!(command_text(&text, ExitStatus::from_raw(0), false, None), text);
     }
 
-    /// A scratch directory that cannot be created - here because the path is
-    /// occupied by a regular file - spills nothing, and says so, rather than
-    /// returning a pointer to a file that was never written.
     #[test]
-    fn a_failed_spill_returns_none_rather_than_a_dead_pointer() {
-        let blocker = tempfile::tempdir().unwrap();
-        let in_the_way = blocker.path().join("tart");
-        std::fs::write(&in_the_way, "occupied").unwrap();
-
-        assert!(spill_to_dir(&in_the_way, &"x".repeat(4_096)).is_none());
+    fn spills_require_an_available_writable_scratch_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = Policy::new(dir.path()).unwrap();
+        assert!(spill_to_file(&base, "output").is_none());
+        let policy = base.add_scratch_root(dir.path()).unwrap();
+        assert!(spill_to_file(&policy.clone().read_only(), "output").is_none());
+        dir.close().unwrap();
+        assert!(spill_to_file(&policy, "output").is_none());
     }
 
     /// A failure past the inline cap shrinks to a head-and-tail excerpt.
@@ -1207,7 +1201,7 @@ mod tests {
             "b".repeat(BASH_FAILURE_CAP)
         );
         let output = output(1 << 8, &text, "");
-        let framed = command_text(&combined_output(&output), output.status, false, true);
+        let framed = command_text(&combined_output(&output), output.status, false, None);
 
         let (excerpted, code) = framed.split_once("\nExit code ").unwrap();
         assert_eq!(code, "1");
@@ -1667,6 +1661,14 @@ mod tests {
             );
             assert_eq!((text, exit), (display, None));
         }
+
+        rig.agent.set_mode(ChatMode::Plan);
+        let (text, _, exit) = execute_recorded(&call("edit", "{}".into()), &rig.tools());
+        assert_eq!(
+            text,
+            "<tool_use_error>the edit tool is not available in plan mode</tool_use_error>"
+        );
+        assert_eq!(exit, None);
 
         rig.agent.set_mode(ChatMode::Chat);
         let agents = Agents::new(|_, _| ());

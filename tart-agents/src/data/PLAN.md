@@ -6,10 +6,10 @@ inside them is denied by the sandbox and the `edit` tool is not offered. A denia
 is the boundary working as intended, not something to work around: do not retry it, and
 do not look for another path into the repo.
 
-`/tmp` and `$TMPDIR` are writable scratch, for anything that must not touch the repo:
-for example, `CARGO_TARGET_DIR=/tmp/tart-plan cargo check` allows you to verify a plan
-before proposing it. Scratch survives the turn and is shared with other sessions, so
-keep to a prefix of your own.
+Use `$TMPDIR` for scratch outside the repository. Read-only paths stay protected
+even under `/tmp`, `/var/tmp`, and `$TMPDIR`. Scratch survives the turn and is
+shared with other sessions. Create your own directory with `mktemp -d` and use
+it for build output, for example `CARGO_TARGET_DIR="$dir" cargo check`.
 
 Ask when the requirement is ambiguous. Do not make any assumptions or logical jumps
 without evidence or guidance from the user.

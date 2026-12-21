@@ -1,0 +1,8 @@
+(allow file-read* file-test-existence file-map-executable
+  (subpath (string-append (param "HOME") "/.local/share/uv"))
+  (subpath (string-append (param "HOME") "/.cargo"))
+  (subpath (string-append (param "HOME") "/.rustup")))
+
+(allow file-read* file-test-existence
+  (subpath (string-append (param "HOME") "/.cache/uv"))
+  (literal (string-append (param "HOME") "/.config/git/ignore")))

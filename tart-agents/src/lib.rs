@@ -20,7 +20,7 @@ mod backends;
 pub mod chatgpt;
 
 #[cfg(target_os = "macos")]
-pub mod sandbox;
+pub use yaps as sandbox;
 
 pub use history::Transcript;
 pub use image::ImageAttachment;
